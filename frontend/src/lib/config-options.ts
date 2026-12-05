@@ -50,6 +50,7 @@ export type CaptchaPolicy = {
 
 export type ConfigOptionsResponse = {
   mailbox_providers: ProviderOption[]
+  mailbox_connection_providers?: ProviderOption[]
   captcha_providers: ProviderOption[]
   sms_providers?: ProviderOption[]
   proxy_providers?: ProviderOption[]
@@ -60,6 +61,7 @@ export type ConfigOptionsResponse = {
   proxy_drivers?: ProviderDriver[]
   push_drivers?: ProviderDriver[]
   mailbox_settings?: ProviderSetting[]
+  mailbox_connection_settings?: ProviderSetting[]
   captcha_settings?: ProviderSetting[]
   sms_settings?: ProviderSetting[]
   proxy_settings?: ProviderSetting[]

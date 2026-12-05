@@ -44,15 +44,17 @@ export default function Settings({ providerType = 'mailbox' }: { providerType?: 
   const loadProviders = useCallback(async () => {
     try {
       const options = await getConfigOptions()
-      setCatalog(options[tabCopy.catalogKey] || [])
-      setSettings(options[tabCopy.settingsKey] || [])
+      const providers = options[tabCopy.catalogKey] || []
+      const providerSettings = options[tabCopy.settingsKey] || []
+      setCatalog(providerType === 'mailbox' ? [...providers, ...(options.mailbox_connection_providers || [])] : providers)
+      setSettings(providerType === 'mailbox' ? [...providerSettings, ...(options.mailbox_connection_settings || [])] : providerSettings)
       setError('')
     } catch {
       setCatalog([])
       setSettings([])
       setError(t('register.providerMetadataError'))
     }
-  }, [t, tabCopy])
+  }, [t, tabCopy, providerType])
 
   useEffect(() => {
     void loadProviders()
@@ -70,16 +72,7 @@ export default function Settings({ providerType = 'mailbox' }: { providerType?: 
       </div>
       <ProviderCards
         providerType={providerType}
-        catalog={providerType === 'mailbox' && !catalog.some(provider => provider.value === 'kaikaimai')
-          ? [...catalog, {
-              value: 'kaikaimai',
-              label: 'kaikaimai',
-              category: 'thirdparty',
-              description: t('providers.integrationPending'),
-              fields: [],
-              previewOnly: true,
-            }]
-          : catalog}
+        catalog={catalog}
         settings={settings}
         onReload={loadProviders}
       />

@@ -81,6 +81,7 @@ from api.mailboxes import router as mailboxes_router
 from api.platforms import router as platforms_router
 from api.provider_definitions import router as provider_definitions_router
 from api.provider_settings import router as provider_settings_router
+from api.kaikaimail import router as kaikaimail_router
 from api.changpt2api import router as changpt2api_router
 from api.system import router as system_router
 from api.task_commands import router as task_commands_router
@@ -151,6 +152,7 @@ app.include_router(mailboxes_router, prefix="/api")
 app.include_router(platforms_router, prefix="/api")
 app.include_router(provider_definitions_router, prefix="/api")
 app.include_router(provider_settings_router, prefix="/api")
+app.include_router(kaikaimail_router, prefix="/api")
 app.include_router(changpt2api_router, prefix="/api")
 app.include_router(tasks_router, prefix="/api")
 app.include_router(task_commands_router, prefix="/api")

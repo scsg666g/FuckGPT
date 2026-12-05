@@ -4,6 +4,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from application.provider_settings import ProviderSettingsService
+from core.kaikaimail import KaikaiMailError, read_kaikaimail_json, request_kaikaimail
 
 router = APIRouter(prefix="/provider-settings", tags=["provider-settings"])
 service = ProviderSettingsService()
@@ -106,6 +107,8 @@ def test_provider(body: ProviderTestRequest):
 
     if body.provider_type == "mailbox":
         return _test_mailbox(definition.driver_type or body.provider_key, extra, definition)
+    elif body.provider_type == "mailbox_connection" and definition.driver_type == "kaikaimai":
+        return _test_kaikaimai(extra)
     elif body.provider_type == "captcha":
         return {"ok": True, "message": "验证码服务暂不支持在线测试，请在注册任务中验证"}
     elif body.provider_type == "sms":
@@ -115,6 +118,17 @@ def test_provider(body: ProviderTestRequest):
     elif body.provider_type == "push":
         return _test_push(definition.driver_type or body.provider_key, extra, definition.label)
     return {"ok": False, "error": f"不支持测试的 provider 类型: {body.provider_type}"}
+
+
+def _test_kaikaimai(config: dict) -> dict:
+    try:
+        balance = read_kaikaimail_json(request_kaikaimail(config, "GET", "/balance"), "balance")
+    except KaikaiMailError as exc:
+        return {"ok": False, "error": str(exc)}
+    points = balance.get("available_points")
+    if type(points) not in {int, float}:
+        return {"ok": False, "error": "KaikaiMail 未返回可用积分"}
+    return {"ok": True, "message": f"连接成功，可用积分 {points:g}"}
 
 
 def _test_mailbox(driver_type: str, extra: dict, definition) -> dict:

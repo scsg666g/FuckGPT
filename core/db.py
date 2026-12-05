@@ -457,6 +457,13 @@ class ProviderSettingModel(SQLModel, table=True):
         self.metadata_json = json.dumps(data or {}, ensure_ascii=False)
 
 
+class KaikaiMailAliasModel(SQLModel, table=True):
+    __tablename__ = "kaikaimail_aliases"
+
+    mother_email: str = Field(primary_key=True)
+    alias_email: str
+
+
 class AccountPushDeliveryModel(SQLModel, table=True):
     """Latest delivery state for one account and one remote push target.
 
