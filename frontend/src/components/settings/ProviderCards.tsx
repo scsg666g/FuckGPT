@@ -164,10 +164,12 @@ function SearchableSelect({ value, options, placeholder, onChange }: {
 /* ------------------------------------------------------------------ */
 /*  Edit modal                                                         */
 /* ------------------------------------------------------------------ */
+type ProviderCardOption = ProviderOption & { previewOnly?: boolean }
+
 function EditModal({
   provider, setting, providerType, onClose, onSaved,
 }: {
-  provider: ProviderOption; setting: ProviderSetting | null; providerType: string
+  provider: ProviderCardOption; setting: ProviderSetting | null; providerType: string
   onClose: () => void; onSaved: () => void
 }) {
   const { t, language } = useI18n()
@@ -319,13 +321,13 @@ function EditModal({
         <div className="flex items-center justify-between border-b border-[var(--border)] px-5 py-4">
           <div>
             <h2 className="text-base font-semibold text-[var(--text-primary)]">{provider.label}</h2>
-            {provider.description && <p className="mt-0.5 text-xs text-[var(--text-muted)]">{provider.description}</p>}
+            {provider.description && !provider.previewOnly && <p className="mt-0.5 text-xs text-[var(--text-muted)]">{provider.description}</p>}
           </div>
           <button onClick={onClose} aria-label={t('common.close')} className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"><X className="h-4 w-4" /></button>
         </div>
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
           {fields.length === 0 ? (
-            <p className="text-sm text-[var(--text-muted)]">{t('providers.noConfig')}</p>
+            <p className="text-sm text-[var(--text-muted)]">{t(provider.previewOnly ? 'providers.integrationPending' : 'providers.noConfig')}</p>
           ) : fields.map(field => {
             const sk = `${provider.value}:${field.key}`
             return (
@@ -413,7 +415,7 @@ function EditModal({
 
         {/* Footer */}
         <div className="flex gap-1.5 border-t border-[var(--border)] px-3 py-3 sm:gap-2 sm:px-5">
-          <Button onClick={handleSave} disabled={saving} className="min-w-0 flex-1 whitespace-nowrap">
+          <Button onClick={handleSave} disabled={saving || provider.previewOnly} className="min-w-0 flex-1 whitespace-nowrap">
             <Save className="h-3.5 w-3.5 mr-1.5" />
             {saved ? `${t('common.saved')} ✓` : saving ? t('common.saving') : t('common.save')}
           </Button>
@@ -433,7 +435,7 @@ function EditModal({
 /* ------------------------------------------------------------------ */
 type Props = {
   providerType: string
-  catalog: ProviderOption[]
+  catalog: ProviderCardOption[]
   settings: ProviderSetting[]
   onReload: () => Promise<void>
   onCreateCustom?: () => void
@@ -441,7 +443,7 @@ type Props = {
 
 export default function ProviderCards({ providerType, catalog, settings, onReload, onCreateCustom }: Props) {
   const { t } = useI18n()
-  const [editTarget, setEditTarget] = useState<{ provider: ProviderOption; setting: ProviderSetting | null } | null>(null)
+  const [editTarget, setEditTarget] = useState<{ provider: ProviderCardOption; setting: ProviderSetting | null } | null>(null)
   const [loading, setLoading] = useState<Record<string, boolean>>({})
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; message?: string; error?: string }>>({})
   const [testingKeys, setTestingKeys] = useState<Record<string, boolean>>({})
@@ -451,7 +453,7 @@ export default function ProviderCards({ providerType, catalog, settings, onReloa
   const defaultKey = settings.find(s => s.enabled && s.is_default)?.provider_key || ''
   const providerTypeLabelKey = `providers.type.${providerType}` as TranslationKey
 
-  const grouped: Record<string, ProviderOption[]> = {}
+  const grouped: Record<string, ProviderCardOption[]> = {}
   for (const p of catalog) {
     const cat = p.category || 'custom'
     if (!grouped[cat]) grouped[cat] = []
@@ -547,13 +549,13 @@ export default function ProviderCards({ providerType, catalog, settings, onReloa
     await onReload()
   })
 
-  const renderCard = (provider: ProviderOption, allowDelete = false) => {
+  const renderCard = (provider: ProviderCardOption, allowDelete = false) => {
     const key = provider.value
     const setting = settingsMap[key]
     const isConfigured = !!setting
     const isEnabled = Boolean(setting?.enabled)
     const isDefault = key === defaultKey
-    const hasFields = (provider.fields || []).length > 0
+    const canEdit = provider.previewOnly || (provider.fields || []).length > 0
 
     return (
       <div key={key}>
@@ -573,9 +575,9 @@ export default function ProviderCards({ providerType, catalog, settings, onReloa
           {/* Right: actions */}
           <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5 sm:shrink-0 sm:gap-2">
             <button
-              onClick={() => hasFields ? setEditTarget({ provider, setting: setting || null }) : undefined}
-              disabled={!hasFields}
-              className={`table-action-btn ${!hasFields ? 'opacity-30 cursor-not-allowed' : ''}`}
+              onClick={() => setEditTarget({ provider, setting: setting || null })}
+              disabled={!canEdit}
+              className={`table-action-btn ${!canEdit ? 'opacity-30 cursor-not-allowed' : ''}`}
             >
               <Pencil className="h-3 w-3 mr-1" /> {t('providers.edit')}
             </button>
@@ -609,7 +611,7 @@ export default function ProviderCards({ providerType, catalog, settings, onReloa
             <Toggle
               checked={isEnabled}
               onChange={v => handleToggle(provider, v)}
-              disabled={loading[key]}
+              disabled={provider.previewOnly || loading[key]}
               label={`${provider.label}: ${isEnabled ? t('providers.enabledState') : t('providers.disabledState')}`}
             />
           </div>

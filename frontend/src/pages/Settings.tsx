@@ -70,7 +70,16 @@ export default function Settings({ providerType = 'mailbox' }: { providerType?: 
       </div>
       <ProviderCards
         providerType={providerType}
-        catalog={catalog}
+        catalog={providerType === 'mailbox' && !catalog.some(provider => provider.value === 'kaikaimai')
+          ? [...catalog, {
+              value: 'kaikaimai',
+              label: 'kaikaimai',
+              category: 'thirdparty',
+              description: t('providers.integrationPending'),
+              fields: [],
+              previewOnly: true,
+            }]
+          : catalog}
         settings={settings}
         onReload={loadProviders}
       />
