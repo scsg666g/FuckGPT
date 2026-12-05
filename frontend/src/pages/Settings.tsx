@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import ProviderCards from '@/components/settings/ProviderCards'
+import Changpt2apiCard from '@/components/settings/Changpt2apiCard'
 import { getConfigOptions } from '@/lib/app-data'
 import type { ProviderOption, ProviderSetting } from '@/lib/config-options'
 import { useI18n } from '@/lib/i18n-context'
@@ -73,6 +74,7 @@ export default function Settings({ providerType = 'mailbox' }: { providerType?: 
         settings={settings}
         onReload={loadProviders}
       />
+      {providerType === 'push' && <Changpt2apiCard />}
     </div>
   )
 }
