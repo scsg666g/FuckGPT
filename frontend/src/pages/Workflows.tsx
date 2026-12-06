@@ -21,7 +21,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { formatDateTime, type Language, type TranslationKey } from '@/lib/i18n'
 import { useI18n } from '@/lib/i18n-context'
-import { cn } from '@/lib/utils'
+import { cn, parseIntegerInRange } from '@/lib/utils'
 import {
   CANCELLABLE_WORKFLOW_STATUSES,
   RETRYABLE_STEP_STATUSES,
@@ -617,8 +617,8 @@ function TemplateDefinitionEditor({
             className="control-surface control-surface-compact"
             type="number"
             min={1}
-            value={Number(template.version || 1)}
-            onChange={(event) => patchRoot({ version: Number(event.target.value || 1) })}
+            value={template.version === undefined ? '1' : String(template.version ?? '')}
+            onChange={(event) => patchRoot({ version: event.target.value === '' ? null : Number(event.target.value) })}
           />
         </label>
         <label className="block">
@@ -794,8 +794,8 @@ function TemplateDefinitionEditor({
                   type="number"
                   min={0}
                   max={200}
-                  value={Number(step.concurrency || 0)}
-                  onChange={(event) => patchStep(index, { concurrency: Number(event.target.value || 0) })}
+                  value={step.concurrency === undefined ? '0' : String(step.concurrency ?? '')}
+                  onChange={(event) => patchStep(index, { concurrency: event.target.value === '' ? null : Number(event.target.value) })}
                 />
               </label>
               <label className="block">
@@ -894,8 +894,8 @@ export default function Workflows() {
   const [savingTemplate, setSavingTemplate] = useState(false)
   const [batchError, setBatchError] = useState('')
   const [batchItemsText, setBatchItemsText] = useState('')
-  const [batchCount, setBatchCount] = useState(5)
-  const [batchConcurrency, setBatchConcurrency] = useState(1)
+  const [batchCount, setBatchCount] = useState('5')
+  const [batchConcurrency, setBatchConcurrency] = useState('1')
   const [launchMode, setLaunchMode] = useState<LaunchMode>('single')
   const [stepInputText, setStepInputText] = useState('{}')
   const [stepInputError, setStepInputError] = useState('')
@@ -1041,8 +1041,8 @@ export default function Workflows() {
     setInputText(formatJson(next))
     setInputError('')
     setLaunchMode('single')
-    setBatchConcurrency(1)
-    setBatchCount(5)
+    setBatchConcurrency('1')
+    setBatchCount('5')
     setPresetData(null)
     setPresetSelection('template')
     setPresetDirty(false)
@@ -1059,8 +1059,8 @@ export default function Workflows() {
         setInputObject(cloneRecord(preferred.input))
         setInputText(formatJson(preferred.input))
         setLaunchMode(preferred.launch_mode)
-        setBatchConcurrency(preferred.batch_concurrency)
-        setBatchCount(preferred.batch_count)
+        setBatchConcurrency(String(preferred.batch_concurrency))
+        setBatchCount(String(preferred.batch_count))
         setPresetSelection(preferred.is_last_used ? 'last' : `preset:${preferred.id}`)
         setPresetDirty(false)
         if (preferred.version_mismatch) {
@@ -1122,8 +1122,8 @@ export default function Workflows() {
     const templateInput = presetData?.template_input || workflowInputForDefinition(selectedDefinition)
     setInputFromObject(cloneRecord(templateInput), { markDirty: false })
     setLaunchMode('single')
-    setBatchConcurrency(1)
-    setBatchCount(5)
+    setBatchConcurrency('1')
+    setBatchCount('5')
     setPresetSelection('template')
     setPresetDirty(false)
     setPresetMessage('已恢复模板默认值')
@@ -1141,8 +1141,8 @@ export default function Workflows() {
     if (preset) {
       setInputFromObject(cloneRecord(preset.input), { markDirty: false })
       setLaunchMode(preset.launch_mode)
-      setBatchConcurrency(preset.batch_concurrency)
-      setBatchCount(preset.batch_count)
+      setBatchConcurrency(String(preset.batch_concurrency))
+      setBatchCount(String(preset.batch_count))
       setPresetSelection(selection)
       setPresetDirty(false)
       setPresetMessage(
@@ -1155,14 +1155,30 @@ export default function Workflows() {
     resetInput()
   }
 
+  const readBatchConcurrency = () => {
+    const concurrency = parseIntegerInRange(batchConcurrency, 1, 50)
+    if (concurrency === null) {
+      throw new Error(t('common.integerRange', { field: t('workflows.batchConcurrency'), min: 1, max: 50 }))
+    }
+    return concurrency
+  }
+
+  const readBatchCount = () => {
+    const count = parseIntegerInRange(batchCount, 1, 200)
+    if (count === null) {
+      throw new Error(t('common.integerRange', { field: t('workflows.batchCount'), min: 1, max: 200 }))
+    }
+    return count
+  }
+
   const currentPresetPayload = (): WorkflowInputPresetPayload => {
     if (!selectedDefinition) throw new Error('请先选择工作流')
     return {
       definition_version: selectedDefinition.version,
       input: parseJsonObject(inputText),
       launch_mode: launchMode,
-      batch_concurrency: batchConcurrency,
-      batch_count: batchCount,
+      batch_concurrency: launchMode === 'batch' ? readBatchConcurrency() : parseIntegerInRange(batchConcurrency, 1, 50) ?? 1,
+      batch_count: launchMode === 'batch' && !batchItemsText.trim() ? readBatchCount() : parseIntegerInRange(batchCount, 1, 200) ?? 5,
     }
   }
 
@@ -1233,8 +1249,8 @@ export default function Workflows() {
       if (preferred) {
         setInputFromObject(cloneRecord(preferred.input), { markDirty: false })
         setLaunchMode(preferred.launch_mode)
-        setBatchConcurrency(preferred.batch_concurrency)
-        setBatchCount(preferred.batch_count)
+        setBatchConcurrency(String(preferred.batch_concurrency))
+        setBatchCount(String(preferred.batch_count))
         setPresetSelection(preferred.is_last_used ? 'last' : `preset:${preferred.id}`)
       } else {
         resetInput()
@@ -1290,7 +1306,7 @@ export default function Workflows() {
         }
       })
     }
-    const count = Math.min(Math.max(Number(batchCount || 1), 1), 200)
+    const count = readBatchCount()
     return Array.from({ length: count }, (_, index) => ({
       name: `${selectedDefinition?.name || selectedDefinition?.key || 'workflow'} #${index + 1}`,
       input: cloneRecord(baseInput),
@@ -1307,7 +1323,9 @@ export default function Workflows() {
       const parsedInput = parseJsonObject(inputText)
       if (launchMode === 'batch') {
         let batchItems: ReturnType<typeof parseBatchItems>
+        let concurrency: number
         try {
+          concurrency = readBatchConcurrency()
           batchItems = parseBatchItems(parsedInput)
         } catch (exc: unknown) {
           setBatchError(exc instanceof Error ? exc.message : t('workflows.batchJsonInvalid'))
@@ -1316,7 +1334,7 @@ export default function Workflows() {
         const batch = await createWorkflowBatch({
           definition_key: selectedDefinition.key,
           version: selectedDefinition.version,
-          concurrency: batchConcurrency,
+          concurrency,
           items: batchItems,
         })
         setSelectedBatchId(batch.id)
@@ -1601,6 +1619,7 @@ export default function Workflows() {
                     value={launchMode}
                     onChange={(event) => {
                       setLaunchMode(event.target.value as LaunchMode)
+                      setBatchError('')
                       setPresetDirty(true)
                     }}
                   >
@@ -1620,7 +1639,8 @@ export default function Workflows() {
                       max={50}
                       value={batchConcurrency}
                       onChange={(event) => {
-                        setBatchConcurrency(Math.min(Math.max(Number(event.target.value || 1), 1), 50))
+                        setBatchConcurrency(event.target.value)
+                        setBatchError('')
                         setPresetDirty(true)
                       }}
                     />
@@ -1642,7 +1662,8 @@ export default function Workflows() {
                         max={200}
                         value={batchCount}
                         onChange={(event) => {
-                          setBatchCount(Math.min(Math.max(Number(event.target.value || 1), 1), 200))
+                          setBatchCount(event.target.value)
+                          setBatchError('')
                           setPresetDirty(true)
                         }}
                       />
@@ -1666,7 +1687,7 @@ export default function Workflows() {
                       spellCheck={false}
                     />
                   </label>
-                  {batchError && <p className="text-xs text-red-400">{batchError}</p>}
+                  {batchError && <p role="alert" className="text-xs text-red-400">{batchError}</p>}
                 </div>
               )}
 

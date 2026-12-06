@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom'
 import { getConfig, getConfigOptions, getPlatforms } from '@/lib/app-data'
 import type { ConfigOptionsResponse } from '@/lib/config-options'
 import { getCaptchaStrategyLabel } from '@/lib/config-options'
-import { apiDownload, apiFetch, triggerBrowserDownload } from '@/lib/utils'
+import { apiDownload, apiFetch, parseIntegerInRange, triggerBrowserDownload } from '@/lib/utils'
 import { formatDateTime, translateAccountStatus } from '@/lib/i18n'
 import { useI18n } from '@/lib/i18n-context'
 import { buildExecutorOptions, buildRegistrationOptions } from '@/lib/registration'
@@ -480,8 +480,8 @@ function RegisterModal({
     identity_mode_options: [],
   })
   const [configLoading, setConfigLoading] = useState(true)
-  const [regCount, setRegCount] = useState(1)
-  const [concurrency, setConcurrency] = useState(1)
+  const [regCount, setRegCount] = useState('1')
+  const [concurrency, setConcurrency] = useState('1')
   const [platformProxyMode, setPlatformProxyMode] = useState('direct')
   const [platformProxyValue, setPlatformProxyValue] = useState('')
   const [preferPasswordRegistration, setPreferPasswordRegistration] = useState(true)
@@ -596,6 +596,17 @@ function RegisterModal({
   const defaultMailboxProvider = enabledMailboxProviders.find(item => item.is_default) || enabledMailboxProviders[0] || null
 
   const start = async () => {
+    const count = parseIntegerInRange(regCount, 1, 99)
+    if (count === null) {
+      setStartError(t('common.integerRange', { field: t('accounts.registrationCount'), min: 1, max: 99 }))
+      return
+    }
+    const workerCount = parseIntegerInRange(concurrency, 1, 20)
+    if (workerCount === null) {
+      setStartError(t('common.integerRange', { field: t('accounts.concurrency'), min: 1, max: 20 }))
+      return
+    }
+
     setStarting(true)
     setStartError('')
     try {
@@ -624,7 +635,7 @@ function RegisterModal({
       const res = await apiFetch('/tasks/register', {
         method: 'POST',
         body: JSON.stringify({
-          count: regCount, concurrency,
+          count, concurrency: workerCount,
           executor_type: selection.executorType,
           captcha_solver: 'auto',
           proxy: platformProxyMode === 'manual' ? platformProxyValue.trim() || null : null,
@@ -829,15 +840,21 @@ function RegisterModal({
 
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label className="text-xs text-[var(--text-muted)] block mb-1">{t('accounts.registrationCount')}</label>
-                    <input type="number" min={1} max={99} value={regCount}
-                      onChange={e => setRegCount(Number(e.target.value))}
+                    <label htmlFor="registration-count" className="text-xs text-[var(--text-muted)] block mb-1">{t('accounts.registrationCount')}</label>
+                    <input id="registration-count" type="number" min={1} max={99} value={regCount}
+                      onChange={e => {
+                        setRegCount(e.target.value)
+                        setStartError('')
+                      }}
                       className="control-surface control-surface-compact text-center" />
                   </div>
                   <div>
-                    <label className="text-xs text-[var(--text-muted)] block mb-1">{t('accounts.concurrency')}</label>
-                    <input type="number" min={1} max={20} value={concurrency}
-                      onChange={e => setConcurrency(Number(e.target.value))}
+                    <label htmlFor="registration-concurrency" className="text-xs text-[var(--text-muted)] block mb-1">{t('accounts.concurrency')}</label>
+                    <input id="registration-concurrency" type="number" min={1} max={20} value={concurrency}
+                      onChange={e => {
+                        setConcurrency(e.target.value)
+                        setStartError('')
+                      }}
                       className="control-surface control-surface-compact text-center" />
                   </div>
                 </div>
@@ -885,7 +902,7 @@ function RegisterModal({
                 </div>
 
                 {startError ? (
-                  <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+                  <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">
                     {startError}
                   </div>
                 ) : null}

@@ -5,6 +5,12 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
 }
 
+export function parseIntegerInRange(value: string, min: number, max: number): number | null {
+  if (!value.trim()) return null
+  const parsed = Number(value)
+  return Number.isInteger(parsed) && parsed >= min && parsed <= max ? parsed : null
+}
+
 export const API = import.meta.env.VITE_API_BASE || '/api'
 export const API_BASE = API
 
