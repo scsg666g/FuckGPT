@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Eye, ListChecks, RefreshCw, Square, X } from "lucide-react";
 
 import { TaskLogPanel } from "@/components/tasks/TaskLogPanel";
@@ -106,12 +106,16 @@ export default function TaskHistory() {
   const [platform, setPlatform] = useState("");
   const [type, setType] = useState("");
   const [loading, setLoading] = useState(false);
+  const [refreshed, setRefreshed] = useState(false);
   const [terminatingId, setTerminatingId] = useState("");
   const [selectedTaskId, setSelectedTaskId] = useState("");
   const [error, setError] = useState("");
+  const latestLoad = useRef(0);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (manual = false) => {
+    const requestId = ++latestLoad.current;
     setLoading(true);
+    setRefreshed(false);
     setError("");
     try {
       const params = new URLSearchParams({
@@ -121,14 +125,18 @@ export default function TaskHistory() {
       if (status) params.set("status", status);
       if (platform) params.set("platform", platform);
       if (type) params.set("type", type);
-      const data = await apiFetch(`/tasks?${params.toString()}`);
+      const data = await apiFetch(`/tasks?${params.toString()}`, manual ? { cache: "no-store" } : undefined);
+      if (requestId !== latestLoad.current) return;
       setItems(data.items || []);
       setTotal(Number(data.total || 0));
       setRunning(Number(data.running || 0));
-    } catch (exc: any) {
-      setError(exc?.message || t("taskHistory.loadFailed"));
+      setRefreshed(manual);
+    } catch (exc: unknown) {
+      if (requestId === latestLoad.current) {
+        setError(manual ? t("taskHistory.refreshFailed") : (exc instanceof Error ? exc.message : t("taskHistory.loadFailed")));
+      }
     } finally {
-      setLoading(false);
+      if (requestId === latestLoad.current) setLoading(false);
     }
   }, [offset, platform, status, t, type]);
 
@@ -173,10 +181,15 @@ export default function TaskHistory() {
             {t("taskHistory.subtitle")}
           </p>
         </div>
-        <Button variant="outline" size="sm" onClick={load} disabled={loading}>
-          <RefreshCw className={cn("mr-1.5 h-4 w-4", loading && "animate-spin")} />
-          {t("common.refresh")}
-        </Button>
+        <div className="flex items-center gap-3">
+          <span role="status" className="text-xs text-[var(--text-muted)]">
+            {refreshed && t("taskHistory.refreshed")}
+          </span>
+          <Button variant="outline" size="sm" onClick={() => void load(true)} disabled={loading} aria-busy={loading}>
+            <RefreshCw className={cn("mr-1.5 h-4 w-4", loading && "animate-spin")} />
+            {loading ? t("taskHistory.refreshing") : t("common.refresh")}
+          </Button>
+        </div>
       </div>
 
       <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
@@ -258,7 +271,7 @@ export default function TaskHistory() {
         </div>
 
         {error && (
-          <div className="border-b border-red-500/20 bg-red-500/10 px-3 py-2 text-sm text-red-400">
+          <div role="alert" className="border-b border-red-500/20 bg-red-500/10 px-3 py-2 text-sm text-red-400">
             {error}
           </div>
         )}
