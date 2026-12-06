@@ -36,32 +36,32 @@ def _pool_array(items: list, indent: str = "") -> str:
     return "[\n" + ",\n".join(entries) + f"\n{indent}]"
 
 
-def _mother_aliases(mothers: list[ApiMailboxEntry], known: set[str]) -> list[ApiMailboxEntry]:
+def _mailbox_aliases(mailboxes: list[ApiMailboxEntry], known: set[str]) -> list[ApiMailboxEntry]:
     table = KaikaiMailAliasModel.__table__
     aliases = []
-    reserved = known | {mother.key for mother in mothers}
+    reserved = known | {mailbox.key for mailbox in mailboxes}
     with Session(engine) as session:
-        for offset in range(0, len(mothers), 500):
-            batch = mothers[offset:offset + 500]
-            keys = [mother.key for mother in batch]
+        for offset in range(0, len(mailboxes), 500):
+            batch = mailboxes[offset:offset + 500]
+            keys = [mailbox.key for mailbox in batch]
             query = select(KaikaiMailAliasModel).where(KaikaiMailAliasModel.mother_email.in_(keys))
             existing = {item.mother_email: item.alias_email for item in session.exec(query)}
             new_rows = []
-            for mother in batch:
-                if mother.key in existing:
+            for mailbox in batch:
+                if mailbox.key in existing:
                     continue
-                local, domain = mother.email.rsplit("@", 1)
+                local, domain = mailbox.email.rsplit("@", 1)
                 while True:
                     suffix = "".join(secrets.choice(ascii_lowercase + digits) for _ in range(6))
                     alias = f"{local}+{suffix}@{domain}"
                     if alias.lower() not in reserved:
                         break
                 reserved.add(alias.lower())
-                new_rows.append({"mother_email": mother.key, "alias_email": alias})
+                new_rows.append({"mother_email": mailbox.key, "alias_email": alias})
             if new_rows:
                 session.execute(insert(table).on_conflict_do_nothing(index_elements=["mother_email"]), new_rows)
                 existing = {item.mother_email: item.alias_email for item in session.exec(query)}
-            aliases.extend(replace(mother, email=existing[mother.key]) for mother in batch)
+            aliases.extend(replace(mailbox, email=existing[mailbox.key]) for mailbox in batch)
         session.commit()
     return aliases
 
@@ -88,7 +88,7 @@ def _merge_pool(existing: str, export_text: str, *, split_alias: bool) -> tuple[
     aliases_added = 0
     if split_alias:
         known.update(entry.key for entry in exported)
-        alias_rows = [f"{entry.email}----{entry.api_url}" for entry in _mother_aliases(exported, known)
+        alias_rows = [f"{entry.email}----{entry.api_url}" for entry in _mailbox_aliases(exported, known)
                       if entry.key not in known]
         rows.extend(alias_rows)
         aliases_added = len(alias_rows)

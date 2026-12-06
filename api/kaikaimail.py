@@ -71,11 +71,8 @@ def _export_summary(response):
 def create_export(body: ExportRequest):
     config = _config()
     pool_file = config.get("kaikaimai_pool_file", "").strip()
-    if body.split_alias:
-        if body.account_type != "mother":
-            raise HTTPException(400, "只有母号支持邮箱分裂")
-        if not pool_file:
-            raise HTTPException(400, "请先设置邮箱池文件路径")
+    if body.split_alias and not pool_file:
+        raise HTTPException(400, "请先设置邮箱池文件路径")
     if pool_file:
         _pool_path(pool_file)
     return _export_summary(_request(
@@ -124,8 +121,8 @@ def save_export(export_id: ExportID, body: SaveExportRequest | None = None):
     split_alias = body is not None and body.split_alias
     if split_alias:
         result = _read_export(_request(config, "GET", f"/exports/{export_id}"))
-        if result.get("account_type") != "mother" or result.get("status") != "completed":
-            raise HTTPException(400, "只有已完成的母号提取任务支持邮箱分裂")
+        if result.get("account_type") not in ("child", "mother") or result.get("status") != "completed":
+            raise HTTPException(400, "只有已完成的子号或母号提取任务支持邮箱分裂")
     content = _download(config, export_id)
     try:
         added, aliases_added = append_kaikaimail_pool(destination, content, split_alias=split_alias)

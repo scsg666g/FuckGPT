@@ -122,7 +122,7 @@ export default function KaikaiMailExport({ configured, poolFile }: { configured:
       request_id: crypto.randomUUID(),
       account_type: accountType,
       count: quantity,
-      split_alias: accountType === 'mother' && Boolean(poolFile) && splitAlias,
+      split_alias: Boolean(poolFile) && splitAlias,
     }
     setAttempt(order)
     setWorking(true)
@@ -178,10 +178,7 @@ export default function KaikaiMailExport({ configured, poolFile }: { configured:
                           name="kaikaimail-account-type"
                           value={value}
                           checked={accountType === value}
-                          onChange={() => {
-                            setAccountType(value)
-                            if (value === 'child') setSplitAlias(false)
-                          }}
+                          onChange={() => setAccountType(value)}
                           className="accent-[var(--accent)]"
                         />
                         {label}
@@ -200,15 +197,15 @@ export default function KaikaiMailExport({ configured, poolFile }: { configured:
                       type="checkbox"
                       className="accent-[var(--accent)]"
                       checked={attempt ? splitRequested : splitAlias && Boolean(poolFile)}
-                      disabled={Boolean(attempt) || accountType !== 'mother' || !poolFile}
+                      disabled={Boolean(attempt) || !poolFile}
                       onChange={event => setSplitAlias(event.target.checked)}
                     />
                     邮箱分裂
                   </label>
                   <p className="mt-1 text-xs text-[var(--text-muted)]">
-                    {accountType === 'mother' && !poolFile
+                    {!poolFile
                       ? '请先在编辑中设置邮箱池文件路径。'
-                      : '每个母号生成一个 +6 位随机字符的别名，并追加到邮箱池。'}
+                      : '每个子号或母号生成一个 +6 位随机字符的别名，并追加到邮箱池。'}
                   </p>
                 </div>
                 {result && (
