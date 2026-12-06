@@ -23,6 +23,16 @@ function isPending(status: string) {
   return ['queued', 'running', 'writing'].includes(status)
 }
 
+function newRequestId() {
+  const bytes = new Uint8Array(16)
+  try {
+    crypto.getRandomValues(bytes)
+  } catch {
+    throw new Error('无法生成订单编号，请刷新页面后重试。')
+  }
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
 function errorMessage(error: unknown) {
   if (!(error instanceof Error)) return '操作失败'
   try {
@@ -118,16 +128,16 @@ export default function KaikaiMailExport({ configured, poolFile }: { configured:
     if (working || !configured || result) return
     const quantity = Number(count)
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > 20000) return
-    const order = attempt ?? {
-      request_id: crypto.randomUUID(),
-      account_type: accountType,
-      count: quantity,
-      split_alias: Boolean(poolFile) && splitAlias,
-    }
-    setAttempt(order)
     setWorking(true)
     setError('')
     try {
+      const order = attempt ?? {
+        request_id: newRequestId(),
+        account_type: accountType,
+        count: quantity,
+        split_alias: Boolean(poolFile) && splitAlias,
+      }
+      setAttempt(order)
       const update = await apiFetch(path, { method: 'POST', body: JSON.stringify(order) })
       setAttempt({ ...order, result: update })
     } catch (err) {
