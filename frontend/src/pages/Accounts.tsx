@@ -596,9 +596,9 @@ function RegisterModal({
   const defaultMailboxProvider = enabledMailboxProviders.find(item => item.is_default) || enabledMailboxProviders[0] || null
 
   const start = async () => {
-    const count = parseIntegerInRange(regCount, 1, 99)
+    const count = parseIntegerInRange(regCount, 1, Number.MAX_SAFE_INTEGER)
     if (count === null) {
-      setStartError(t('common.integerRange', { field: t('accounts.registrationCount'), min: 1, max: 99 }))
+      setStartError(t('accounts.invalidRegistrationCount'))
       return
     }
     const workerCount = parseIntegerInRange(concurrency, 1, 20)
@@ -841,7 +841,7 @@ function RegisterModal({
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label htmlFor="registration-count" className="text-xs text-[var(--text-muted)] block mb-1">{t('accounts.registrationCount')}</label>
-                    <input id="registration-count" type="number" min={1} max={99} value={regCount}
+                    <input id="registration-count" type="number" min={1} value={regCount}
                       onChange={e => {
                         setRegCount(e.target.value)
                         setStartError('')

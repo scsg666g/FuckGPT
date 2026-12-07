@@ -437,6 +437,7 @@ const ZH_MESSAGES = {
   "accounts.selectExecutorDesc":
     "选择浏览器在后台执行，或显示浏览器窗口。",
   "accounts.registrationCount": "注册数量",
+  "accounts.invalidRegistrationCount": "请输入有效的正整数作为注册数量。",
   "accounts.concurrency": "并发数",
   "accounts.identitySummary": "注册身份",
   "accounts.executorSummary": "执行方式",
@@ -1011,6 +1012,7 @@ const EN_MESSAGES: Record<TranslationKey, string> = {
   "accounts.selectExecutorDesc":
     "Choose whether the browser runs in the background or remains visible.",
   "accounts.registrationCount": "Registration Count",
+  "accounts.invalidRegistrationCount": "Enter a valid positive integer for registration count.",
   "accounts.concurrency": "Concurrency",
   "accounts.identitySummary": "Identity",
   "accounts.executorSummary": "Executor",
