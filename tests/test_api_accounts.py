@@ -302,6 +302,33 @@ def test_list_accounts_empty(client):
     assert data["items"] == []
 
 
+def test_list_account_ids_respects_filters_and_sort_across_pages(client):
+    first = _create_account(email="matching-first@example.com", extra={"region": "US"})
+    second = _create_account(email="matching-second@example.com", extra={"region": "US"})
+    _create_account(email="matching-other-region@example.com", extra={"region": "JP"})
+    _create_account(email="unrelated@example.com", extra={"region": "US"})
+
+    params = {
+        "platform": "chatgpt",
+        "search": "matching-",
+        "region": "US",
+        "sort_order": "asc",
+        "page": 2,
+        "page_size": 1,
+    }
+    page = client.get("/api/accounts", params=params)
+    assert page.status_code == 200
+    assert [item["id"] for item in page.json()["items"]] == [second]
+
+    response = client.get("/api/accounts", params={**params, "ids_only": True})
+    assert response.status_code == 200
+    assert response.json() == {"ids": [first, second]}
+
+    empty = client.get("/api/accounts", params={**params, "ids_only": True, "region": "GB"})
+    assert empty.status_code == 200
+    assert empty.json() == {"ids": []}
+
+
 def test_list_accounts_after_create(client):
     _create_account()
     resp = client.get("/api/accounts")

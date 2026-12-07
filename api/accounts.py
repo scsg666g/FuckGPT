@@ -150,6 +150,7 @@ def list_accounts(
     region: str = "",
     sort_by: str = "created_at",
     sort_order: str = "desc",
+    ids_only: bool = False,
 ):
     filters = AccountFilters(
         search=search or email,
@@ -176,6 +177,8 @@ def list_accounts(
         sort_by=sort_by,
         sort_order=sort_order,
     )
+    if ids_only:
+        return {"ids": service.list_account_ids(platform, filters)}
     return service.list_accounts(AccountQuery(platform=platform, filters=filters, page=page, page_size=page_size))
 
 

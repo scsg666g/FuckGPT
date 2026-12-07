@@ -108,6 +108,14 @@ function toApiFilters(filters: AccountFilterState) {
   }
 }
 
+function accountQueryParams(platform: string, filters: AccountFilterState) {
+  const params = new URLSearchParams({ platform })
+  for (const [key, value] of Object.entries(toApiFilters(filters))) {
+    if (value) params.set(key, value)
+  }
+  return params
+}
+
 function getActiveFilterCount(filters: AccountFilterState) {
   return (Object.keys(filters) as Array<keyof AccountFilterState>).filter(key => {
     if (key === 'search' || key === 'sort_by' || key === 'sort_order') return false
@@ -2445,6 +2453,8 @@ export default function Accounts() {
   const [showRegister, setShowRegister] = useState(false)
   const [platformsMap, setPlatformsMap] = useState<Record<string, any>>({})
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set())
+  const [selectingAll, setSelectingAll] = useState(false)
+  const [selectAllFailed, setSelectAllFailed] = useState(false)
   const [actionResult, setActionResult] = useState<{ title: string; payload: any } | null>(null)
   const [bulkDeleting, setBulkDeleting] = useState(false)
   const [batchRefreshing, setBatchRefreshing] = useState(false)
@@ -2458,6 +2468,7 @@ export default function Accounts() {
   const [batchCodexConcurrency, setBatchCodexConcurrency] = useState(2)
   const [pushTargets, setPushTargets] = useState<PushTarget[]>([])
   const loadRequestRef = useRef(0)
+  const selectAllRequestRef = useRef<AbortController | null>(null)
   const filterKey = JSON.stringify(filters)
 
   useEffect(() => {
@@ -2500,20 +2511,22 @@ export default function Accounts() {
 
   useEffect(() => {
     setSelectedIds(new Set())
+    setSelectingAll(false)
+    setSelectAllFailed(false)
     setPage(1)
+    return () => {
+      selectAllRequestRef.current?.abort()
+      selectAllRequestRef.current = null
+    }
   }, [tab, filterKey])
 
   const load = useCallback(async (requestedPage = page) => {
     const requestId = ++loadRequestRef.current
     setLoading(true)
     try {
-      const params = new URLSearchParams({
-        platform: tab,
-        page: String(requestedPage),
-        page_size: String(ACCOUNT_PAGE_SIZE),
-      })
-      const apiFilters = toApiFilters(filters)
-      Object.entries(apiFilters).forEach(([key, value]) => { if (value) params.set(key, value) })
+      const params = accountQueryParams(tab, filters)
+      params.set('page', String(requestedPage))
+      params.set('page_size', String(ACCOUNT_PAGE_SIZE))
       const data = await apiFetch(`/accounts?${params}`)
       if (requestId !== loadRequestRef.current) return
       const nextTotal = Number(data.total || 0)
@@ -2577,6 +2590,7 @@ export default function Accounts() {
   const pageIds = accounts.map(acc => acc.id)
   const allSelectedOnPage = pageIds.length > 0 && pageIds.every(id => selectedIds.has(id))
   const selectedCount = selectedIds.size
+  const allMatchingSelected = total > 0 && selectedCount === total && allSelectedOnPage
   const totalPages = Math.max(1, Math.ceil(total / ACCOUNT_PAGE_SIZE))
   const rangeStart = total > 0 ? (page - 1) * ACCOUNT_PAGE_SIZE + 1 : 0
   const rangeEnd = total > 0 ? Math.min(page * ACCOUNT_PAGE_SIZE, total) : 0
@@ -2597,6 +2611,34 @@ export default function Accounts() {
       else pageIds.forEach(id => next.add(id))
       return next
     })
+  }
+
+  const toggleAllMatching = async () => {
+    if (selectAllRequestRef.current) return
+    setSelectAllFailed(false)
+    if (allMatchingSelected) {
+      setSelectedIds(new Set())
+      return
+    }
+
+    const request = new AbortController()
+    selectAllRequestRef.current = request
+    setSelectingAll(true)
+    try {
+      const params = accountQueryParams(tab, filters)
+      params.set('ids_only', 'true')
+      const response = await apiFetch(`/accounts?${params}`, { signal: request.signal })
+      if (request.signal.aborted) return
+      if (!Array.isArray(response?.ids)) throw new Error('Missing account IDs')
+      setSelectedIds(new Set<number>(response.ids))
+    } catch {
+      if (!request.signal.aborted) setSelectAllFailed(true)
+    } finally {
+      if (selectAllRequestRef.current === request) {
+        selectAllRequestRef.current = null
+        setSelectingAll(false)
+      }
+    }
   }
 
   const copy = (text: string) => {
@@ -2910,7 +2952,7 @@ export default function Accounts() {
                     <ShieldCheck className={`mr-1 h-3.5 w-3.5 ${batchCodexAuthorizing ? 'animate-pulse' : ''}`} />
                     {batchCodexAuthorizing ? '授权中...' : `Codex授权(${selectedCount || total})`}
                   </Button>
-                  <BatchCopyTokenButton selectedIds={[...selectedIds]} disabled={loading || bulkDeleting} />
+                  <BatchCopyTokenButton selectedIds={[...selectedIds]} disabled={loading || bulkDeleting || selectingAll} />
                 </div>
               </>
             ) : null}
@@ -2932,7 +2974,7 @@ export default function Accounts() {
               <Button
                 size="sm"
                 variant="ghost"
-                disabled={bulkDeleting}
+                disabled={bulkDeleting || selectingAll}
                 className="h-7 px-2.5 text-red-500 hover:bg-red-500/10 hover:text-red-600"
                 onClick={async () => {
                   if (!confirm(t('accounts.deleteSelectedConfirm', { count: selectedCount }))) return
@@ -2990,6 +3032,11 @@ export default function Accounts() {
 
       <Card className="min-h-0 flex-1 overflow-hidden p-0 border border-[var(--border)] shadow-sm">
         <div className="flex h-full min-h-0 flex-col">
+          {selectAllFailed && (
+            <p role="alert" className="shrink-0 border-b border-[var(--border)] px-3 py-2 text-xs text-red-500">
+              {t('accounts.selectAllFailed')}
+            </p>
+          )}
           <div className="glass-table-wrap min-h-0 flex-1 overflow-auto">
         <table className="table-fixed w-full min-w-[1280px] text-sm">
           <colgroup>
@@ -3010,10 +3057,27 @@ export default function Accounts() {
                   type="checkbox"
                   checked={allSelectedOnPage}
                   onChange={togglePage}
+                  disabled={selectingAll || loading || pageIds.length === 0}
+                  aria-label={t('accounts.selectPage')}
                   className="checkbox-accent rounded-[3px] border-[var(--border)] focus:ring-[var(--text-primary)] focus:ring-offset-0 bg-transparent text-[var(--text-primary)]"
                 />
               </th>
-              <th className="px-3 py-2 text-left">{t('common.email')}</th>
+              <th className="px-3 py-2 text-left">
+                <div className="flex items-center gap-2">
+                  <span>{t('common.email')}</span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-6 shrink-0 whitespace-nowrap px-2"
+                    title={t('accounts.selectAllTitle')}
+                    disabled={loading || bulkDeleting || selectingAll || total === 0 || searchDraft !== filters.search}
+                    onClick={toggleAllMatching}
+                  >
+                    {t(selectingAll ? 'accounts.selectingAll' : allMatchingSelected ? 'accounts.clearSelection' : 'accounts.selectAll')}
+                  </Button>
+                </div>
+              </th>
               <th className="px-3 py-2 text-left">{t('common.password')}</th>
               <th className="px-3 py-2 text-left">{t('common.status')}</th>
               <th className="px-3 py-2 text-left">Codex</th>
@@ -3064,6 +3128,7 @@ export default function Accounts() {
                     type="checkbox"
                     checked={selectedIds.has(acc.id)}
                     onChange={() => toggleOne(acc.id)}
+                    disabled={selectingAll || loading}
                     className="checkbox-accent rounded-[3px] border-[var(--border)] focus:ring-[var(--text-primary)] focus:ring-offset-0 bg-transparent text-[var(--text-primary)] transition-all opacity-40 group-hover:opacity-100 data-[state=checked]:opacity-100"
                   />
                 </td>
