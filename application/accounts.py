@@ -7,6 +7,7 @@ import re
 
 from core.datetime_utils import serialize_datetime
 from domain.accounts import (
+    AccountFilters,
     AccountImportLine,
     AccountQuery,
     AccountRecord,
@@ -217,6 +218,9 @@ class AccountsService:
             "page": query.page,
             "items": [self._serialize(item) for item in items],
         }
+
+    def list_account_ids(self, platform: str, filters: AccountFilters) -> list[int]:
+        return [item.id for item in self.repository.select_filtered(platform, filters)]
 
     def get_account(self, account_id: int) -> dict | None:
         item = self.repository.get(account_id)
