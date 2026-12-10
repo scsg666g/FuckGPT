@@ -43,6 +43,10 @@ class ApiMailboxEntry:
         return self.email.strip().lower()
 
 
+class ApiMailboxPoolEmptyError(RuntimeError):
+    pass
+
+
 def _truthy(value: object) -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "on", "y"}
 
@@ -295,23 +299,25 @@ class ApiMailboxPool(BaseMailbox):
             entries.extend(self._load_pool_file_entries())
         entries = _deduplicate_entries(entries)
         if not entries:
-            raise RuntimeError(
+            raise ApiMailboxPoolEmptyError(
                 "API 邮箱池为空，请填写邮箱 API 池或配置邮箱池 JSON 文件路径"
             )
         return entries
 
-    def _available_entry(self) -> ApiMailboxEntry:
+    def inventory(self) -> tuple[list[ApiMailboxEntry], set[str]]:
+        """Return configured entries in order and the keys eligible for allocation."""
         from core.mailbox_lifecycle import MailboxAllocationLifecycle
 
         entries = self._entries()
-        lifecycle = MailboxAllocationLifecycle()
+        unavailable = MailboxAllocationLifecycle().unavailable_identifiers(provider_name="api_mailbox")
+        return entries, {entry.key for entry in entries if entry.key not in unavailable}
+
+    def _available_entry(self) -> ApiMailboxEntry:
+        entries, available = self.inventory()
         for entry in entries:
-            if lifecycle.is_available(
-                provider_name="api_mailbox",
-                resource_identifier=entry.key,
-            ):
+            if entry.key in available:
                 return entry
-        raise RuntimeError(f"API 邮箱池已用尽: total={len(entries)}")
+        raise RuntimeError(f"API 邮箱池已用尽（池条目 {len(entries)}，当前可分配 0）")
 
     def _reserve(self, entry: ApiMailboxEntry) -> None:
         # Allocation state is owned by MailboxAllocationLifecycle.  Keep this

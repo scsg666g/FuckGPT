@@ -129,6 +129,14 @@ class MailboxAllocationLifecycle:
             ).first()
             return resource is None or resource.status == RESOURCE_AVAILABLE
 
+    def unavailable_identifiers(self, *, provider_name: str) -> set[str]:
+        with Session(db.engine) as session:
+            return set(session.exec(
+                select(MailboxResourceModel.resource_identifier)
+                .where(MailboxResourceModel.provider_name == _text(provider_name))
+                .where(MailboxResourceModel.status != RESOURCE_AVAILABLE)
+            ).all())
+
     def allocate(
         self,
         *,

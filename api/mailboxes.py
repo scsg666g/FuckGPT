@@ -5,12 +5,14 @@ from typing import Any, Optional
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field
 
+from core.api_mailbox import ApiMailboxPool, ApiMailboxPoolEmptyError
 from core.mailbox_store import (
     ACCOUNT_MAILBOX_LINKS_FILE,
     MAILBOX_ACCOUNTS_FILE,
     MAILBOX_ADDRESSES_FILE,
     MailboxStore,
 )
+from infrastructure.provider_settings_repository import ProviderSettingsRepository
 
 
 router = APIRouter(prefix="/mailboxes", tags=["mailboxes"])
@@ -90,7 +92,25 @@ def list_mailbox_resources(summary: bool = False):
             "created_at", "updated_at",
         )
         items = [{key: item.get(key) for key in fields} for item in items]
-    return {"items": items, "paths": _paths()}
+    config = ProviderSettingsRepository().resolve_runtime_settings("mailbox", "api_mailbox")
+    try:
+        entries, available = ApiMailboxPool.from_config(config).inventory()
+    except ApiMailboxPoolEmptyError:
+        entries, available = [], set()
+    except (OSError, ValueError, RuntimeError):
+        return {
+            "items": items, "paths": _paths(),
+            "api_mailbox_pool": {"error": "读取 API 邮箱池失败，请检查邮箱服务的池配置。"},
+        }
+
+    pool_keys = {entry.key for entry in entries}
+    for item in items:
+        if item.get("provider") == "api_mailbox":
+            item["in_api_pool"] = str(item.get("address") or "").strip().lower() in pool_keys
+    return {
+        "items": items, "paths": _paths(),
+        "api_mailbox_pool": {"total": len(entries), "allocatable": len(available)},
+    }
 
 
 @router.get("/resources/{address_id}")

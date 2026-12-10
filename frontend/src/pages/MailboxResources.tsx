@@ -53,6 +53,7 @@ type MailboxResource = {
   parent_email?: string;
   login_account?: string;
   status: string;
+  in_api_pool?: boolean;
   mailbox_status?: string;
   reserved?: boolean;
   reserved_for?: Record<string, any>;
@@ -83,6 +84,7 @@ type MailMessage = {
 type MailboxPayload = {
   items: MailboxResource[];
   paths?: Record<string, string>;
+  api_mailbox_pool?: { total: number; allocatable: number } | { error: string };
 };
 
 type MailboxDetail = {
@@ -111,7 +113,8 @@ const compactTimeFormat = new Intl.DateTimeFormat(undefined, {
 
 const statusOptions = [
   { value: "all", label: "全部未归档" },
-  { value: "available", label: "可用" },
+  { value: "available", label: "台账可用" },
+  { value: "outside_api_pool", label: "未加入当前池" },
   { value: "allocated", label: "已分配" },
   { value: "bound", label: "已绑定" },
   { value: "expired", label: "已过期" },
@@ -121,6 +124,10 @@ const statusOptions = [
 
 function resourceStatus(status: string) {
   return status === "registered" ? "bound" : status;
+}
+
+function isOutsideApiPool(resource: MailboxResource) {
+  return resource.status === "available" && resource.in_api_pool === false;
 }
 
 function statusLabel(status?: string) {
@@ -660,6 +667,7 @@ export default function MailboxResources() {
   const loadRequest = useRef<AbortController | null>(null);
   const detailRequest = useRef<AbortController | null>(null);
   const tableScroll = useRef<HTMLDivElement>(null);
+  const pool = payload.api_mailbox_pool;
 
   const { counts, providers } = useMemo(() => {
     const counts = new Map<string, number>();
@@ -678,7 +686,11 @@ export default function MailboxResources() {
     const other: MailboxResource[] = [];
     for (const item of payload.items) {
       if (statusFilter === "all" && item.status === "archived") continue;
-      if (statusFilter !== "all" && resourceStatus(item.status) !== statusFilter) continue;
+      if (statusFilter === "outside_api_pool") {
+        if (!isOutsideApiPool(item)) continue;
+      } else if (statusFilter !== "all" && resourceStatus(item.status) !== statusFilter) {
+        continue;
+      }
       if (providerFilter !== "all" && item.provider !== providerFilter) continue;
       if (needle) {
         const haystack = [
@@ -972,14 +984,25 @@ export default function MailboxResources() {
               className={`rounded border px-2 py-1 ${statusFilter === "available" ? "border-[var(--accent-edge)] bg-[var(--accent-soft)] text-[var(--text-primary)]" : "border-[var(--border)] bg-[var(--bg-card)]"}`}
               onClick={() => { setStatusFilter(statusFilter === "available" ? "all" : "available"); setPage(1); }}
             >
-              可用邮箱 {counts.get("available") ?? 0}
+              台账可用 {counts.get("available") ?? 0}
             </button>
+            {pool && "allocatable" in pool && (
+              <span
+                className="rounded border border-[var(--border)] bg-[var(--bg-card)] px-2 py-1"
+                title="包含已加入 API 邮箱池、尚未出现在资源台账里的邮箱"
+              >
+                当前池可分配 {pool.allocatable} / {pool.total}
+              </span>
+            )}
             {Boolean(counts.get("archived")) && (
               <span className="rounded border border-[var(--border)] bg-[var(--bg-card)] px-2 py-1">已归档 {counts.get("archived")}</span>
             )}
           </div>
           <div className="ml-auto text-xs text-[var(--text-muted)]">匹配 {visibleResources.length}</div>
         </div>
+        {pool && "error" in pool && (
+          <p role="status" className="px-3 pb-3 text-xs text-amber-600 dark:text-amber-400">{pool.error}</p>
+        )}
         {selectedCount > 0 ? (
           <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border)] px-3 py-2">
             <span className="mr-1 text-xs text-[var(--text-muted)]">选中 {selectedCount}</span>
@@ -1078,6 +1101,9 @@ export default function MailboxResources() {
                   </td>
                   <td className="px-3 py-2.5 align-top">
                     <StatusPill status={resource.status} />
+                    {isOutsideApiPool(resource) && (
+                      <div className="mt-1 text-xs text-amber-600 dark:text-amber-400">未加入当前池</div>
+                    )}
                   </td>
                   <td className="px-3 py-2.5 align-top text-[var(--text-secondary)]">
                     <div className="truncate" title={resource.provider}>{providerLabel(resource.provider)}</div>

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from core.api_mailbox import ApiMailboxPool, parse_api_mailbox_json, parse_api_mailbox_rows
+from core.mailbox_lifecycle import ALLOCATION_FAILED, MailboxAllocationLifecycle
 
 
 class FakeResponse:
@@ -316,3 +319,51 @@ def test_api_mailbox_legacy_used_ledger_no_longer_decides_availability(tmp_path)
 
     assert mailbox.get_email().email == "user@example.com"
     assert json.loads(state_file.read_text(encoding="utf-8"))["used"]
+
+
+def test_resource_page_and_allocator_use_the_same_api_pool_availability(client, tmp_path):
+    lifecycle = MailboxAllocationLifecycle()
+    held_row = "held@example.com----https://mail.example/code?key=private-key"
+    other_row = "removed@example.com----https://mail.example/other"
+    lifecycle.allocate(
+        mailbox_account=ApiMailboxPool(pool_text=held_row).get_email(),
+        provider="api_mailbox", platform="chatgpt", attempt_id="held",
+    )
+    released = lifecycle.allocate(
+        mailbox_account=ApiMailboxPool(pool_text=other_row).get_email(),
+        provider="api_mailbox", platform="chatgpt", attempt_id="released",
+    )
+    lifecycle.release(released.id, outcome=ALLOCATION_FAILED)
+
+    pool_file = tmp_path / "pool.json"
+    fresh_row = "new@example.com----https://mail.example/fresh"
+    pool_file.write_text(json.dumps([held_row, fresh_row]), encoding="utf-8")
+    setting = client.put("/api/provider-settings", json={
+        "provider_type": "mailbox", "provider_key": "api_mailbox",
+        "config": {"api_mailbox_pool_text": held_row, "api_mailbox_pool_file": str(pool_file)},
+    })
+    assert setting.status_code == 200
+
+    response = client.get("/api/mailboxes/resources", params={"summary": True})
+    assert response.status_code == 200
+    assert "private-key" not in response.text
+    data = response.json()
+    rows = {item["address"]: item for item in data["items"]}
+    assert rows["removed@example.com"]["status"] == "available"
+    assert rows["removed@example.com"]["in_api_pool"] is False
+    assert rows["held@example.com"]["in_api_pool"] is True
+    assert "new@example.com" not in rows
+    assert data["api_mailbox_pool"] == {"total": 2, "allocatable": 1}
+    allocator = ApiMailboxPool(pool_text=held_row, pool_file=str(pool_file))
+    assert allocator.peek_email() == "new@example.com"
+
+    pool_file.write_text(json.dumps([held_row]), encoding="utf-8")
+    data = client.get("/api/mailboxes/resources", params={"summary": True}).json()
+    assert data["api_mailbox_pool"] == {"total": 1, "allocatable": 0}
+    with pytest.raises(RuntimeError, match="池条目 1，当前可分配 0"):
+        allocator.get_email()
+
+    pool_file.write_text("{ invalid", encoding="utf-8")
+    data = client.get("/api/mailboxes/resources", params={"summary": True}).json()
+    assert "error" in data["api_mailbox_pool"]
+    assert all("in_api_pool" not in item for item in data["items"])
