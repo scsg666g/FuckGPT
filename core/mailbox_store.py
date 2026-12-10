@@ -93,6 +93,35 @@ class MailboxStore:
             addresses = _read_list(MAILBOX_ADDRESSES_FILE)
             links = _read_list(ACCOUNT_MAILBOX_LINKS_FILE)
 
+        resources = self._legacy_resources(accounts, addresses, links)
+        canonical_addresses = {(_text(item.get("provider")).lower(), _text(item.get("address")).lower()) for item in canonical}
+        return canonical + [
+            item for item in resources
+            if (_text(item.get("provider")).lower(), _text(item.get("address")).lower()) not in canonical_addresses
+        ]
+
+    def get_resource_details(self, address_id: str) -> dict[str, Any] | None:
+        from core.mailbox_lifecycle import MailboxAllocationLifecycle
+
+        canonical_id = MailboxAllocationLifecycle.parse_public_resource_id(address_id)
+        if canonical_id is not None:
+            resources = MailboxAllocationLifecycle().list_resources(resource_id=canonical_id)
+            return {"resource": resources[0], "account": None, "address": None, "link": None} if resources else None
+
+        with _LOCK:
+            address = self.get_address(address_id)
+            if not address:
+                return None
+            account = self.get_account(_text(address.get("mailbox_account_id")))
+            links = [item for item in self.list_links() if item.get("mailbox_address_id") == address_id]
+        resource = self._legacy_resources([account] if account else [], [address], links)[0]
+        link = next((item for item in links if item.get("id") == resource.get("link_id")), None)
+        return {"resource": resource, "account": account, "address": address, "link": link}
+
+    @staticmethod
+    def _legacy_resources(
+        accounts: list[dict[str, Any]], addresses: list[dict[str, Any]], links: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
         account_by_id = {str(item.get("id") or ""): item for item in accounts}
         links_by_address: dict[str, list[dict[str, Any]]] = {}
         for link in links:
@@ -102,7 +131,12 @@ class MailboxStore:
         def _status(account: dict[str, Any] | None, address: dict[str, Any], link: dict[str, Any] | None) -> str:
             account_status = _normalize_status((account or {}).get("status"))
             address_status = _normalize_status(address.get("status"))
-            if account_status in {"disabled", "inactive"} or address_status in {"disabled", "inactive"}:
+            statuses = {account_status, address_status}
+            if "archived" in statuses:
+                return "archived"
+            if "expired" in statuses:
+                return "expired"
+            if not account or statuses & {"disabled", "inactive", "error"}:
                 return "disabled"
             if link:
                 return "registered"
@@ -146,22 +180,7 @@ class MailboxStore:
 
         order = {"registered": 0, "allocated": 1, "available": 2, "disabled": 3}
         resources.sort(key=lambda item: (order.get(str(item.get("status") or ""), 9), str(item.get("updated_at") or ""), str(item.get("address") or "")))
-        canonical_addresses = {
-            (
-                str(item.get("provider") or "").strip().lower(),
-                str(item.get("address") or "").strip().lower(),
-            )
-            for item in canonical
-        }
-        return canonical + [
-            item
-            for item in resources
-            if (
-                str(item.get("provider") or "").strip().lower(),
-                str(item.get("address") or "").strip().lower(),
-            )
-            not in canonical_addresses
-        ]
+        return resources
 
     def get_account(self, account_id: str) -> dict[str, Any] | None:
         account_id = _text(account_id)
@@ -331,11 +350,10 @@ class MailboxStore:
 
         canonical_id = MailboxAllocationLifecycle.parse_public_resource_id(address_id)
         if canonical_id is not None:
-            MailboxAllocationLifecycle().release_resource(canonical_id)
-            return next(
-                (item for item in MailboxAllocationLifecycle().list_resources() if item.get("id") == address_id),
-                None,
-            )
+            lifecycle = MailboxAllocationLifecycle()
+            lifecycle.release_resource(canonical_id)
+            resources = lifecycle.list_resources(resource_id=canonical_id)
+            return resources[0] if resources else None
         mailbox_account_id = ""
         updated: dict[str, Any] | None = None
         with _LOCK:

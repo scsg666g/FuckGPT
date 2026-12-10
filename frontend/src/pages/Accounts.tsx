@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef, useCallback, type ReactNode } from 'react'
+import { useEffect, useState, useRef, useCallback, useMemo, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { getConfig, getConfigOptions, getPlatforms } from '@/lib/app-data'
 import type { ConfigOptionsResponse } from '@/lib/config-options'
@@ -1437,19 +1437,6 @@ function ActionMenu({
   }, [actions.length])
 
   useEffect(() => {
-    let active = true
-    loadPlatformActions('chatgpt')
-      .then((items) => {
-        if (active) setActions(items)
-      })
-      .catch(() => {
-        if (active) setActions([])
-      })
-    return () => {
-      active = false
-    }
-  }, [])
-  useEffect(() => {
     if (toast) { const t = setTimeout(() => setToast(null), 4000); return () => clearTimeout(t) }
   }, [toast])
   useEffect(() => {
@@ -2437,14 +2424,16 @@ export default function Accounts() {
   const { t, language } = useI18n()
   const tab = 'chatgpt'
 
-  const [accounts, setAccounts] = useState<any[]>([])
-  const [total, setTotal] = useState(0)
+  const [accountPage, setAccountPage] = useState<{ items: any[]; total: number; page: number; filters: string } | null>(null)
   const [page, setPage] = useState(1)
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState(false)
+  const [statsError, setStatsError] = useState(false)
+  const [refreshVersion, setRefreshVersion] = useState(0)
   const [filters, setFilters] = useState<AccountFilterState>(() => readFiltersFromUrl())
   const [searchDraft, setSearchDraft] = useState(() => readFiltersFromUrl().search)
   const [showMoreFilters, setShowMoreFilters] = useState(false)
-  const [filterStats, setFilterStats] = useState<any>({ total: 0, mailbox_providers: [], regions: [] })
+  const [filterStats, setFilterStats] = useState<any>({})
   const [savedFilters, setSavedFilters] = useState<SavedFilterPreset[]>(() => {
     try { return JSON.parse(localStorage.getItem(SAVED_FILTERS_KEY) || '[]') } catch { return [] }
   })
@@ -2467,9 +2456,14 @@ export default function Accounts() {
   const [batchCodexOAuthMode, setBatchCodexOAuthMode] = useState('browser')
   const [batchCodexConcurrency, setBatchCodexConcurrency] = useState(2)
   const [pushTargets, setPushTargets] = useState<PushTarget[]>([])
-  const loadRequestRef = useRef(0)
   const selectAllRequestRef = useRef<AbortController | null>(null)
   const filterKey = JSON.stringify(filters)
+  const matchingPage = accountPage?.filters === filterKey ? accountPage : null
+  const accounts = matchingPage?.page === page ? matchingPage.items : []
+  const total = matchingPage?.total ?? 0
+  const registeredDateFormat = useMemo(() => new Intl.DateTimeFormat(language, { month: '2-digit', day: '2-digit' }), [language])
+  const registeredTimeFormat = useMemo(() => new Intl.DateTimeFormat(language, { hour: '2-digit', minute: '2-digit', hour12: false }), [language])
+  const refresh = useCallback(() => setRefreshVersion(version => version + 1), [])
 
   useEffect(() => {
     getConfig().then((config) => {
@@ -2484,18 +2478,25 @@ export default function Accounts() {
     apiFetch('/accounts/push-targets')
       .then(data => setPushTargets(Array.isArray(data?.items) ? data.items : []))
       .catch(() => setPushTargets([]))
-    apiFetch(`/accounts/stats?platform=${tab}`)
-      .then(data => setFilterStats(data || {}))
-      .catch(() => {})
   }, [])
 
   useEffect(() => {
+    const request = new AbortController()
+    setStatsError(false)
+    apiFetch(`/accounts/stats?platform=${tab}&filter_only=true`, { signal: request.signal })
+      .then(data => { if (!request.signal.aborted) setFilterStats(data) })
+      .catch(() => { if (!request.signal.aborted) setStatsError(true) })
+    return () => request.abort()
+  }, [tab, refreshVersion])
+
+  useEffect(() => {
+    if (searchDraft === filters.search) return
     const timer = setTimeout(() => {
       setPage(1)
-      setFilters(current => current.search === searchDraft ? current : { ...current, search: searchDraft })
+      setFilters(current => ({ ...current, search: searchDraft }))
     }, 350)
     return () => clearTimeout(timer)
-  }, [searchDraft])
+  }, [searchDraft, filters.search])
 
   useEffect(() => {
     const params = new URLSearchParams()
@@ -2513,33 +2514,37 @@ export default function Accounts() {
     setSelectedIds(new Set())
     setSelectingAll(false)
     setSelectAllFailed(false)
-    setPage(1)
     return () => {
       selectAllRequestRef.current?.abort()
       selectAllRequestRef.current = null
     }
   }, [tab, filterKey])
 
-  const load = useCallback(async (requestedPage = page) => {
-    const requestId = ++loadRequestRef.current
+  useEffect(() => {
+    const request = new AbortController()
     setLoading(true)
-    try {
-      const params = accountQueryParams(tab, filters)
-      params.set('page', String(requestedPage))
-      params.set('page_size', String(ACCOUNT_PAGE_SIZE))
-      const data = await apiFetch(`/accounts?${params}`)
-      if (requestId !== loadRequestRef.current) return
-      const nextTotal = Number(data.total || 0)
-      const lastPage = Math.max(1, Math.ceil(nextTotal / ACCOUNT_PAGE_SIZE))
-      setAccounts(data.items)
-      setTotal(nextTotal)
-      if (requestedPage > lastPage) setPage(lastPage)
-    } finally {
-      if (requestId === loadRequestRef.current) setLoading(false)
-    }
-  }, [tab, filterKey, page])
-
-  useEffect(() => { load(page) }, [load, page])
+    setLoadError(false)
+    const params = accountQueryParams(tab, filters)
+    params.set('page', String(page))
+    params.set('page_size', String(ACCOUNT_PAGE_SIZE))
+    apiFetch(`/accounts?${params}`, { signal: request.signal })
+      .then(data => {
+        if (request.signal.aborted) return
+        const lastPage = Math.max(1, Math.ceil(data.total / ACCOUNT_PAGE_SIZE))
+        if (page > lastPage) {
+          setPage(lastPage)
+          return
+        }
+        setAccountPage({ items: data.items, total: data.total, page, filters: filterKey })
+      })
+      .catch(() => {
+        if (request.signal.aborted) return
+        setAccountPage(null)
+        setLoadError(true)
+      })
+      .finally(() => { if (!request.signal.aborted) setLoading(false) })
+    return () => request.abort()
+  }, [tab, filters, filterKey, page, refreshVersion])
 
   const pushAccounts = useCallback(async (ids: number[], targetKey = '', selectAll = false, activeFilters = filters) => {
     const target = pushTargets.find(item => item.key === targetKey)
@@ -2547,7 +2552,11 @@ export default function Accounts() {
       || pushTargets[0]
     if (!target) throw new Error('未配置已启用的推送目标')
 
-    if (!selectAll) setAccounts(current => markPushPending(current, ids, target, new Date().toISOString()))
+    if (!selectAll) {
+      setAccountPage(current => current && {
+        ...current, items: markPushPending(current.items, ids, target, new Date().toISOString()),
+      })
+    }
     try {
       const result = await apiFetch('/accounts/push', {
         method: 'POST',
@@ -2565,9 +2574,9 @@ export default function Accounts() {
       })
       return result
     } finally {
-      await load()
+      refresh()
     }
-  }, [filterKey, load, pushTargets, tab])
+  }, [filters, refresh, pushTargets, tab])
 
   
   const exportCsv = () => {
@@ -2655,9 +2664,11 @@ export default function Accounts() {
     ...(filterStats.push_targets || []).map((item: any) => [item.key, { key: item.key, label: item.label || item.key }] as const),
   ]).values())
   const updateFilter = (key: keyof AccountFilterState, value: string) => {
+    setPage(1)
     setFilters(current => ({ ...current, [key]: value }))
   }
   const resetFilters = () => {
+    setPage(1)
     setFilters({ ...EMPTY_ACCOUNT_FILTERS })
     setSearchDraft('')
   }
@@ -2671,6 +2682,7 @@ export default function Accounts() {
   const applyPreset = (name: string) => {
     const preset = savedFilters.find(item => item.name === name)
     if (!preset) return
+    setPage(1)
     setFilters({ ...EMPTY_ACCOUNT_FILTERS, ...preset.filters })
     setSearchDraft(preset.filters.search || '')
   }
@@ -2721,9 +2733,9 @@ export default function Accounts() {
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-4 overflow-hidden">
-      {detail && <DetailModal acc={detail} onClose={() => setDetail(null)} onSave={() => { setDetail(null); load() }} />}
-      {showImport && <ImportModal onClose={() => setShowImport(false)} onDone={() => { setShowImport(false); load() }} />}
-      {showRegister && <RegisterModal platformMeta={platformsMap[tab]} onClose={() => setShowRegister(false)} onDone={() => load()} />}
+      {detail && <DetailModal acc={detail} onClose={() => setDetail(null)} onSave={() => { setDetail(null); refresh() }} />}
+      {showImport && <ImportModal onClose={() => setShowImport(false)} onDone={() => { setShowImport(false); refresh() }} />}
+      {showRegister && <RegisterModal platformMeta={platformsMap[tab]} onClose={() => setShowRegister(false)} onDone={refresh} />}
       {showRefreshOptions && (
         <RefreshCreditsOptionsModal
           targetCount={refreshTargetCount}
@@ -2746,13 +2758,13 @@ export default function Accounts() {
             setBatchTaskStatus(null)
             setBatchRefreshing(false)
             setBatchCodexAuthorizing(false)
-            load()
+            refresh()
           }}
           onDone={(status) => {
             setBatchTaskStatus(status)
             setBatchRefreshing(false)
             setBatchCodexAuthorizing(false)
-            load()
+            refresh()
           }}
         />
       )}
@@ -2764,16 +2776,17 @@ export default function Accounts() {
             </h1>
             <div className="hidden h-4 w-[1px] bg-[var(--border)] sm:block"></div>
             <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
-              <button onClick={resetFilters} className="filter-stat-chip">全部 {filterStats.total || 0}</button>
-              <button onClick={() => updateFilter('status', filters.status === 'trial' ? '' : 'trial')} className={`filter-stat-chip filter-stat-success ${filters.status === 'trial' ? 'is-active' : ''}`}>试用 {filterStats.trial || 0}</button>
-              <button onClick={() => updateFilter('status', filters.status === 'subscribed' ? '' : 'subscribed')} className={`filter-stat-chip filter-stat-accent ${filters.status === 'subscribed' ? 'is-active' : ''}`}>订阅 {filterStats.subscribed || 0}</button>
-              <button onClick={() => updateFilter('mailbox_bound', filters.mailbox_bound === 'bound' ? '' : 'bound')} className={`filter-stat-chip ${filters.mailbox_bound === 'bound' ? 'is-active' : ''}`}>验证邮箱 {filterStats.mailbox_bound || 0}</button>
-              <button onClick={() => updateFilter('checked_state', filters.checked_state === 'unchecked' ? '' : 'unchecked')} className={`filter-stat-chip filter-stat-warning ${filters.checked_state === 'unchecked' ? 'is-active' : ''}`}>未检测 {filterStats.unchecked || 0}</button>
-              <button onClick={() => updateFilter('codex_auth_state', filters.codex_auth_state === 'unauthorized' ? '' : 'unauthorized')} className={`filter-stat-chip ${filters.codex_auth_state === 'unauthorized' ? 'is-active' : ''}`}>Codex 未授权 {filterStats.codex_unauthorized || 0}</button>
-              <button onClick={() => updateFilter('push_status', filters.push_status === 'not_pushed' ? '' : 'not_pushed')} className={`filter-stat-chip ${filters.push_status === 'not_pushed' ? 'is-active' : ''}`}>未推送 {filterStats.push_not_pushed || 0}</button>
-              <button onClick={() => updateFilter('push_status', filters.push_status === 'failed' ? '' : 'failed')} className={`filter-stat-chip filter-stat-danger ${filters.push_status === 'failed' ? 'is-active' : ''}`}>推送失败 {filterStats.push_failed || 0}</button>
-              <button onClick={() => updateFilter('status', filters.status === 'invalid' ? '' : 'invalid')} className={`filter-stat-chip filter-stat-danger ${filters.status === 'invalid' ? 'is-active' : ''}`}>失效 {filterStats.invalid || 0}</button>
-              <button onClick={() => updateFilter('status', filters.status === 'deactivated' ? '' : 'deactivated')} className={`filter-stat-chip filter-stat-danger ${filters.status === 'deactivated' ? 'is-active' : ''}`}>封号 {filterStats.deactivated || 0}</button>
+              <button onClick={resetFilters} className="filter-stat-chip">全部 {filterStats.total ?? '—'}</button>
+              <button onClick={() => updateFilter('status', filters.status === 'trial' ? '' : 'trial')} className={`filter-stat-chip filter-stat-success ${filters.status === 'trial' ? 'is-active' : ''}`}>试用 {filterStats.trial ?? '—'}</button>
+              <button onClick={() => updateFilter('status', filters.status === 'subscribed' ? '' : 'subscribed')} className={`filter-stat-chip filter-stat-accent ${filters.status === 'subscribed' ? 'is-active' : ''}`}>订阅 {filterStats.subscribed ?? '—'}</button>
+              <button onClick={() => updateFilter('mailbox_bound', filters.mailbox_bound === 'bound' ? '' : 'bound')} className={`filter-stat-chip ${filters.mailbox_bound === 'bound' ? 'is-active' : ''}`}>验证邮箱 {filterStats.mailbox_bound ?? '—'}</button>
+              <button onClick={() => updateFilter('checked_state', filters.checked_state === 'unchecked' ? '' : 'unchecked')} className={`filter-stat-chip filter-stat-warning ${filters.checked_state === 'unchecked' ? 'is-active' : ''}`}>未检测 {filterStats.unchecked ?? '—'}</button>
+              <button onClick={() => updateFilter('codex_auth_state', filters.codex_auth_state === 'unauthorized' ? '' : 'unauthorized')} className={`filter-stat-chip ${filters.codex_auth_state === 'unauthorized' ? 'is-active' : ''}`}>Codex 未授权 {filterStats.codex_unauthorized ?? '—'}</button>
+              <button onClick={() => updateFilter('push_status', filters.push_status === 'not_pushed' ? '' : 'not_pushed')} className={`filter-stat-chip ${filters.push_status === 'not_pushed' ? 'is-active' : ''}`}>未推送 {filterStats.push_not_pushed ?? '—'}</button>
+              <button onClick={() => updateFilter('push_status', filters.push_status === 'failed' ? '' : 'failed')} className={`filter-stat-chip filter-stat-danger ${filters.push_status === 'failed' ? 'is-active' : ''}`}>推送失败 {filterStats.push_failed ?? '—'}</button>
+              <button onClick={() => updateFilter('status', filters.status === 'invalid' ? '' : 'invalid')} className={`filter-stat-chip filter-stat-danger ${filters.status === 'invalid' ? 'is-active' : ''}`}>失效 {filterStats.invalid ?? '—'}</button>
+              <button onClick={() => updateFilter('status', filters.status === 'deactivated' ? '' : 'deactivated')} className={`filter-stat-chip filter-stat-danger ${filters.status === 'deactivated' ? 'is-active' : ''}`}>封号 {filterStats.deactivated ?? '—'}</button>
+              {statsError && <span role="alert" className="text-red-500">统计加载失败，请刷新。</span>}
               {selectedCount > 0 && <span className="flex items-center rounded-full bg-[var(--text-primary)]/10 px-2 py-0.5 font-medium text-[var(--text-primary)] ring-1 ring-inset ring-[var(--text-primary)]/20">{t('accounts.selected', { count: selectedCount })}</span>}
             </div>
           </div>
@@ -2967,7 +2980,7 @@ export default function Accounts() {
               <Zap className={`mr-1 h-3.5 w-3.5 ${batchRefreshing ? 'animate-pulse' : ''}`} />
               {batchRefreshing ? t('accounts.refreshingCredits') : t('accounts.refreshCredits')}
             </Button>
-            <Button variant="ghost" size="sm" onClick={() => load()} disabled={loading} className="h-7 w-7 p-0 text-[var(--text-muted)] hover:text-[var(--text-primary)]">
+            <Button variant="ghost" size="sm" onClick={refresh} disabled={loading} title="刷新账号列表和统计" aria-label="刷新账号列表和统计" className="h-7 w-7 p-0 text-[var(--text-muted)] hover:text-[var(--text-primary)]">
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             </Button>
             {selectedCount > 0 && (
@@ -2984,7 +2997,7 @@ export default function Accounts() {
                       [...selectedIds].map(id => apiFetch(`/accounts/${id}`, { method: 'DELETE' }))
                     )
                     setSelectedIds(new Set())
-                    load()
+                    refresh()
                   } finally {
                     setBulkDeleting(false)
                   }
@@ -3095,8 +3108,10 @@ export default function Accounts() {
                     <div className="flex h-12 w-12 items-center justify-center rounded-full bg-[var(--bg-pane)] border border-[var(--border)] shadow-sm">
                       <svg className="h-6 w-6 text-[var(--text-muted)]" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M20 13V6a2 2 0 00-2-2H6a2 2 0 00-2 2v7m16 0v5a2 2 0 01-2 2H6a2 2 0 01-2-2v-5m16 0h-2.586a1 1 0 00-.707.293l-2.414 2.414a1 1 0 01-.707.293h-3.172a1 1 0 01-.707-.293l-2.414-2.414A1 1 0 006.586 13H4" /></svg>
                     </div>
-                    <h3 className="text-sm font-medium text-[var(--text-primary)]">{t('accounts.emptyTitle')}</h3>
-                    <p className="text-xs text-[var(--text-muted)] max-w-sm">{t('accounts.emptyDesc')}</p>
+                    <h3 className="text-sm font-medium text-[var(--text-primary)]">
+                      {loading ? '正在加载账号…' : loadError ? '加载账号失败，请刷新。' : t('accounts.emptyTitle')}
+                    </h3>
+                    {!loading && !loadError && <p className="text-xs text-[var(--text-muted)] max-w-sm">{t('accounts.emptyDesc')}</p>}
                   </div>
                 </td>
               </tr>
@@ -3113,13 +3128,9 @@ export default function Accounts() {
                 const pushDisplayTime = pushDelivery?.status === 'success'
                   ? pushDelivery?.pushed_at || pushDelivery?.last_attempt_at
                   : pushDelivery?.last_attempt_at
-                const registeredDate = acc.created_at ? formatDateTime(acc.created_at, language, {
-                  month: '2-digit', day: '2-digit',
-                }) : '-'
-                const registeredTime = acc.created_at ? formatDateTime(acc.created_at, language, {
-                  hour: '2-digit', minute: '2-digit', hour12: false,
-                }) : ''
-                const registeredAt = registeredTime ? `${registeredDate} ${registeredTime}` : registeredDate
+                const createdAt = new Date(acc.created_at || NaN)
+                const registeredAt = Number.isNaN(createdAt.getTime()) ? '-' :
+                  `${registeredDateFormat.format(createdAt)} ${registeredTimeFormat.format(createdAt)}`
                 return (
               <tr key={acc.id} className="group border-b border-[var(--border)]/30 hover:bg-[var(--text-primary)]/[0.02] transition-colors cursor-pointer"
                   onClick={() => setDetail(acc)}>
@@ -3247,9 +3258,9 @@ export default function Accounts() {
                     <ActionMenu
                       acc={acc}
                       onDetail={() => setDetail(acc)}
-                      onDelete={() => load()}
+                      onDelete={refresh}
                       onResult={(title, payload) => setActionResult({ title, payload })}
-                      onChanged={() => load()}
+                      onChanged={refresh}
                       canPush={pushTargets.length > 0}
                       onPush={() => pushAccounts([acc.id], '')}
                     />
@@ -3264,7 +3275,7 @@ export default function Accounts() {
           </div>
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-[var(--border)] px-4 py-2.5 text-xs text-[var(--text-muted)]">
             <span>
-              {t('accounts.range', { start: rangeStart, end: rangeEnd, total })}
+              {loading && matchingPage?.page !== page ? '正在加载…' : t('accounts.range', { start: rangeStart, end: rangeEnd, total })}
             </span>
             <div className="flex items-center gap-2">
               <Button

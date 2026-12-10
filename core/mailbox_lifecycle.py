@@ -14,9 +14,11 @@ from typing import Any
 
 from sqlalchemy import delete
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import aliased
 from sqlmodel import Session, select
 
 from core import db
+from core.datetime_utils import serialize_datetime
 from core.db import (
     MailboxAccountLinkModel,
     MailboxAllocationModel,
@@ -662,30 +664,29 @@ class MailboxAllocationLifecycle:
             session.commit()
             return len(links)
 
-    def list_resources(self) -> list[dict[str, Any]]:
-        with Session(db.engine) as session:
-            resources = list(
-                session.exec(
-                    select(MailboxResourceModel).order_by(
-                        MailboxResourceModel.updated_at.desc(),
-                        MailboxResourceModel.id.desc(),
-                    )
-                ).all()
+    def list_resources(self, *, resource_id: int | None = None) -> list[dict[str, Any]]:
+        history = aliased(MailboxAllocationModel)
+        latest_id = (
+            select(history.id)
+            .where(history.resource_id == MailboxResourceModel.id)
+            .order_by(history.started_at.desc(), history.id.desc())
+            .limit(1)
+            .correlate(MailboxResourceModel)
+            .scalar_subquery()
+        )
+        statement = (
+            select(MailboxResourceModel, MailboxAllocationModel, MailboxAccountLinkModel)
+            .join_from(MailboxResourceModel, MailboxAllocationModel, MailboxAllocationModel.id == latest_id, isouter=True)
+            .join_from(
+                MailboxResourceModel, MailboxAccountLinkModel,
+                MailboxAccountLinkModel.resource_id == MailboxResourceModel.id, isouter=True,
             )
-            result: list[dict[str, Any]] = []
-            for resource in resources:
-                latest = session.exec(
-                    select(MailboxAllocationModel)
-                    .where(MailboxAllocationModel.resource_id == int(resource.id or 0))
-                    .order_by(MailboxAllocationModel.started_at.desc())
-                ).first()
-                link = session.exec(
-                    select(MailboxAccountLinkModel).where(
-                        MailboxAccountLinkModel.resource_id == int(resource.id or 0)
-                    )
-                ).first()
-                result.append(self._serialize_resource(resource, latest, link))
-            return result
+            .order_by(MailboxResourceModel.updated_at.desc(), MailboxResourceModel.id.desc())
+        )
+        if resource_id is not None:
+            statement = statement.where(MailboxResourceModel.id == resource_id)
+        with Session(db.engine) as session:
+            return [self._serialize_resource(resource, latest, link) for resource, latest, link in session.exec(statement)]
 
     def get_resource(self, resource_id: int) -> MailboxResourceModel | None:
         with Session(db.engine) as session:
@@ -842,6 +843,6 @@ class MailboxAllocationLifecycle:
             "allocation_id": latest.id if latest else "",
             "allocation_status": latest.status if latest else "",
             "allocation_reason": latest.reason if latest else "",
-            "updated_at": resource.updated_at.isoformat() if resource.updated_at else "",
-            "created_at": resource.created_at.isoformat() if resource.created_at else "",
+            "updated_at": serialize_datetime(resource.updated_at) or "",
+            "created_at": serialize_datetime(resource.created_at) or "",
         }

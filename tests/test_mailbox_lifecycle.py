@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pytest
+from sqlalchemy import event
 from sqlmodel import Session, select
 
 from core import db
@@ -86,6 +87,40 @@ def test_failed_allocation_keeps_history_and_returns_resource_immediately():
         attempt_id="task-2:worker_1",
     )
     assert second.resource_id == allocation.resource_id
+
+
+def test_resource_list_uses_one_query_and_keeps_latest_allocation():
+    lifecycle = MailboxAllocationLifecycle()
+    mailbox = _mailbox("available@example.com")
+    for attempt in range(3):
+        allocation = lifecycle.allocate(
+            mailbox_account=mailbox, provider="api_mailbox", platform="chatgpt", attempt_id=f"attempt-{attempt}",
+        )
+        lifecycle.release(allocation.id, outcome=ALLOCATION_FAILED, reason=f"failure {attempt}")
+    lifecycle.allocate(
+        mailbox_account=_mailbox("allocated@example.com", identifier="other"),
+        provider="api_mailbox", platform="chatgpt", attempt_id="other-attempt",
+    )
+
+    statements = []
+
+    def capture(_connection, _cursor, statement, _parameters, _context, _executemany):
+        statements.append(statement)
+
+    event.listen(db.engine, "before_cursor_execute", capture)
+    try:
+        resources = {item["address"]: item for item in lifecycle.list_resources()}
+    finally:
+        event.remove(db.engine, "before_cursor_execute", capture)
+
+    assert len(statements) == 1
+    available = resources["available@example.com"]
+    assert available["status"] == RESOURCE_AVAILABLE
+    assert available["allocation_id"] == allocation.id
+    assert available["allocation_reason"] == "failure 2"
+    assert available["updated_at"].endswith("Z")
+    assert resources["allocated@example.com"]["status"] == RESOURCE_ALLOCATED
+    assert lifecycle.list_resources(resource_id=allocation.resource_id) == [available]
 
 
 def test_existing_account_allocation_is_archived_instead_of_returned_to_pool():

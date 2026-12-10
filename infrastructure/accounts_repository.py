@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+from sqlalchemy import func
 from sqlmodel import Session, select
 
 from core.account_display import build_account_display_summary
@@ -55,6 +56,8 @@ def _to_record(
     model: AccountModel,
     graph: dict | None = None,
     push_deliveries: list[dict] | None = None,
+    *,
+    for_filtering: bool = False,
 ) -> AccountRecord:
     graph = graph or {}
     overview = graph.get("overview") or {}
@@ -70,7 +73,7 @@ def _to_record(
         email=model.email,
         password=model.password,
         user_id=model.user_id,
-        primary_token=resolve_primary_token(model, graph),
+        primary_token="" if for_filtering else resolve_primary_token(model, graph),
         trial_end_time=int(overview.get("trial_end_time") or 0),
         cashier_url=str(overview.get("cashier_url") or ""),
         lifecycle_status=lifecycle_status,
@@ -79,7 +82,7 @@ def _to_record(
         plan_name=plan_name,
         display_status=display_status,
         overview=overview,
-        display_summary=build_account_display_summary(
+        display_summary={} if for_filtering else build_account_display_summary(
             platform=model.platform,
             email=model.email,
             lifecycle_status=lifecycle_status,
@@ -90,7 +93,7 @@ def _to_record(
             overview=overview,
             provider_resources=provider_resources,
         ),
-        account_view=build_account_view(model, graph),
+        account_view=build_account_view(model, graph, include_display=not for_filtering),
         credentials=list(graph.get("credentials") or []),
         provider_accounts=list(graph.get("provider_accounts") or []),
         provider_resources=provider_resources,
@@ -271,19 +274,32 @@ class AccountsRepository:
             return (ensure_utc_datetime(raw) or datetime.min.replace(tzinfo=timezone.utc), record.id)
         return sorted(records, key=key, reverse=filters.sort_order != "asc")
 
+    @staticmethod
+    def _account_statement(platform: str):
+        statement = select(AccountModel)
+        return statement.where(AccountModel.platform == platform) if platform else statement
+
+    def _select_filtered_in_session(
+        self, session: Session, platform: str, filters: AccountFilters, *, for_filtering: bool = False
+    ) -> list[AccountRecord]:
+        models = session.exec(self._account_statement(platform)).all()
+        records = self._load_records(session, models, for_filtering=for_filtering)
+        matched = [record for record in records if self._record_matches(record, filters)]
+        return self._sort_records(matched, filters)
+
     def select_filtered(self, platform: str, filters: AccountFilters | None = None) -> list[AccountRecord]:
-        effective = self._effective_filters(filters)
         with Session(engine) as session:
-            statement = select(AccountModel)
-            if platform:
-                statement = statement.where(AccountModel.platform == platform)
-            models = session.exec(statement.order_by(AccountModel.id.desc())).all()
-            records = self._load_records(session, models)
-        matched = [record for record in records if self._record_matches(record, effective)]
-        return self._sort_records(matched, effective)
+            return self._select_filtered_in_session(session, platform, self._effective_filters(filters))
+
+    def list_ids(self, platform: str, filters: AccountFilters) -> list[int]:
+        with Session(engine) as session:
+            records = self._select_filtered_in_session(session, platform, filters, for_filtering=True)
+            return [record.id for record in records]
 
     def filter_stats(self, platform: str) -> dict:
-        records = self.select_filtered(platform, AccountFilters())
+        with Session(engine) as session:
+            models = session.exec(self._account_statement(platform).order_by(AccountModel.created_at.desc(), AccountModel.id.desc())).all()
+            records = self._load_records(session, models, for_filtering=True)
         mailbox_providers: set[str] = set()
         regions: set[str] = set()
         push_targets: dict[str, str] = {}
@@ -308,17 +324,14 @@ class AccountsRepository:
             security = view.get("security") or {}
             mailbox = ((view.get("verification") or {}).get("mailbox") or {})
             codex = view.get("codex") or {}
-            if record.plan_state == "trial":
+            status_values = {record.lifecycle_status, record.validity_status, record.plan_state, record.display_status}
+            if "trial" in status_values:
                 counts["trial"] += 1
-            if record.plan_state == "subscribed":
+            if "subscribed" in status_values:
                 counts["subscribed"] += 1
-            if (
-                record.validity_status == "deactivated"
-                or record.lifecycle_status == "deactivated"
-                or record.display_status == "deactivated"
-            ):
+            if "deactivated" in status_values:
                 counts["deactivated"] += 1
-            if record.validity_status == "invalid" or record.lifecycle_status == "invalid":
+            if "invalid" in status_values:
                 counts["invalid"] += 1
             if mailbox:
                 counts["mailbox_bound"] += 1
@@ -356,10 +369,25 @@ class AccountsRepository:
             ],
         }
 
+    @classmethod
+    def _load_records(
+        cls, session: Session, models: list[AccountModel], *, for_filtering: bool = False
+    ) -> list[AccountRecord]:
+        # Keep graph queries below SQLite's variable limit for large account sets.
+        batch_size = 500
+        records: list[AccountRecord] = []
+        for start in range(0, len(models), batch_size):
+            records.extend(cls._load_record_batch(
+                session, models[start:start + batch_size], for_filtering=for_filtering,
+            ))
+        return records
+
     @staticmethod
-    def _load_records(session: Session, models: list[AccountModel]) -> list[AccountRecord]:
+    def _load_record_batch(
+        session: Session, models: list[AccountModel], *, for_filtering: bool
+    ) -> list[AccountRecord]:
         account_ids = [int(model.id or 0) for model in models if model.id]
-        graphs = load_account_graphs(session, account_ids)
+        graphs = load_account_graphs(session, account_ids, for_filtering=for_filtering)
         missing = [
             model
             for model in models
@@ -369,13 +397,13 @@ class AccountsRepository:
             for model in missing:
                 sync_account_graph(session, model)
             session.commit()
-            graphs = load_account_graphs(session, account_ids)
+            graphs = load_account_graphs(session, account_ids, for_filtering=for_filtering)
         deliveries_by_account: dict[int, list[dict]] = {account_id: [] for account_id in account_ids}
         if account_ids:
             deliveries = session.exec(
                 select(AccountPushDeliveryModel)
                 .where(AccountPushDeliveryModel.account_id.in_(account_ids))
-                .order_by(AccountPushDeliveryModel.updated_at.desc())
+                .order_by(AccountPushDeliveryModel.updated_at.desc(), AccountPushDeliveryModel.id.desc())
             ).all()
             for delivery in deliveries:
                 deliveries_by_account.setdefault(delivery.account_id, []).append({
@@ -394,6 +422,7 @@ class AccountsRepository:
                 model,
                 graphs.get(int(model.id or 0), {}),
                 deliveries_by_account.get(int(model.id or 0), []),
+                for_filtering=for_filtering,
             )
             for model in models
         ]
@@ -403,10 +432,28 @@ class AccountsRepository:
         page_size = min(max(query.page_size, 1), 200)
         start = (page - 1) * page_size
         effective = self._effective_filters(query.filters, status=query.status, search=query.email)
-        records = self.select_filtered(query.platform, effective)
-        total = len(records)
-        end = start + page_size
-        return total, records[start:end]
+        with Session(engine) as session:
+            statement = self._account_statement(query.platform)
+            sort_only = AccountFilters(sort_by=effective.sort_by, sort_order=effective.sort_order)
+            if effective == sort_only and effective.sort_by not in {"checked_at", "expires_at"}:
+                sort_column = AccountModel.updated_at if effective.sort_by == "updated_at" else AccountModel.created_at
+                ordering = (sort_column.asc(), AccountModel.id.asc()) if effective.sort_order == "asc" else (
+                    sort_column.desc(), AccountModel.id.desc(),
+                )
+                total = session.exec(select(func.count()).select_from(statement.subquery())).one()
+                models = session.exec(statement.order_by(*ordering).offset(start).limit(page_size)).all()
+                return total, self._load_records(session, models)
+
+            matches = self._select_filtered_in_session(session, query.platform, effective, for_filtering=True)
+            page_ids = [record.id for record in matches[start:start + page_size]]
+            if not page_ids:
+                return len(matches), []
+            models_by_id = {
+                model.id: model
+                for model in session.exec(statement.where(AccountModel.id.in_(page_ids))).all()
+            }
+            models = [models_by_id[account_id] for account_id in page_ids if account_id in models_by_id]
+            return len(matches), self._load_records(session, models)
 
     def get(self, account_id: int) -> AccountRecord | None:
         with Session(engine) as session:
@@ -595,7 +642,7 @@ class AccountsRepository:
     def stats(self) -> AccountStats:
         with Session(engine) as session:
             accounts = session.exec(select(AccountModel).order_by(AccountModel.created_at.desc(), AccountModel.id.desc())).all()
-            records = self._load_records(session, accounts)
+            records = self._load_records(session, accounts, for_filtering=True)
         stats = compute_account_stats(
             [
                 {

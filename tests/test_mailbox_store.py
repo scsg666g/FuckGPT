@@ -355,3 +355,25 @@ def test_mailbox_api_manages_json_resources(client, monkeypatch, tmp_path):
     assert len(listed.json()["accounts"]) == 1
     assert len(listed.json()["addresses"]) == 1
     assert len(listed.json()["links"]) == 1
+
+    summaries = client.get("/api/mailboxes/resources", params={"summary": True})
+    assert summaries.status_code == 200
+    item, = summaries.json()["items"]
+    assert item["status"] == "registered"
+    assert item["chatgpt_account_id"] == 99
+    assert "metadata" not in item
+    assert "mail-password" not in summaries.text
+
+    detail = client.get(f"/api/mailboxes/resources/{mailbox_address_id}")
+    assert detail.status_code == 200
+    assert detail.headers["Cache-Control"] == "no-store"
+    assert detail.json()["link"]["id"] == linked.json()["id"]
+
+    assert client.post(f"/api/mailboxes/addresses/{mailbox_address_id}/release").status_code == 200
+    available, = client.get("/api/mailboxes/resources", params={"summary": True}).json()["items"]
+    assert available["status"] == "available"
+    assert available["chatgpt_account_id"] is None
+
+    assert client.patch(f"/api/mailboxes/accounts/{mailbox_account_id}", json={"status": "expired"}).status_code == 200
+    expired, = client.get("/api/mailboxes/resources", params={"summary": True}).json()["items"]
+    assert expired["status"] == "expired"

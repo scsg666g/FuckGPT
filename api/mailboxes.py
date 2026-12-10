@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from core.mailbox_store import (
@@ -81,8 +81,25 @@ def get_mailboxes():
 
 
 @router.get("/resources")
-def list_mailbox_resources():
-    return {"items": _store().list_resources(), "paths": _paths()}
+def list_mailbox_resources(summary: bool = False):
+    items = _store().list_resources()
+    if summary:
+        fields = (
+            "id", "mailbox_account_id", "mailbox_address_id", "address", "address_type", "provider",
+            "parent_email", "login_account", "status", "chatgpt_account_id", "chatgpt_account_email",
+            "created_at", "updated_at",
+        )
+        items = [{key: item.get(key) for key in fields} for item in items]
+    return {"items": items, "paths": _paths()}
+
+
+@router.get("/resources/{address_id}")
+def get_mailbox_resource(address_id: str, response: Response):
+    detail = _store().get_resource_details(address_id)
+    if detail is None:
+        raise HTTPException(404, "邮箱资源不存在")
+    response.headers["Cache-Control"] = "no-store"
+    return detail
 
 
 @router.get("/accounts")

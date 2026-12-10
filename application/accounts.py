@@ -220,7 +220,7 @@ class AccountsService:
         }
 
     def list_account_ids(self, platform: str, filters: AccountFilters) -> list[int]:
-        return [item.id for item in self.repository.select_filtered(platform, filters)]
+        return self.repository.list_ids(platform, filters)
 
     def get_account(self, account_id: int) -> dict | None:
         item = self.repository.get(account_id)

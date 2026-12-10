@@ -302,6 +302,35 @@ def test_list_accounts_empty(client):
     assert data["items"] == []
 
 
+def test_default_list_loads_details_only_for_the_requested_page(client, monkeypatch):
+    from infrastructure import accounts_repository
+
+    timestamp = datetime(2026, 7, 1, tzinfo=timezone.utc)
+    with Session(engine) as session:
+        accounts = [
+            AccountModel(platform="chatgpt", email=f"page-{number}@example.com", password="pw", created_at=timestamp)
+            for number in range(4)
+        ]
+        session.add_all(accounts)
+        session.commit()
+        expected_id = accounts[-2].id
+
+    load_graphs = accounts_repository.load_account_graphs
+    loaded_ids = set()
+
+    def track_graphs(session, account_ids, **kwargs):
+        loaded_ids.update(account_ids)
+        return load_graphs(session, account_ids, **kwargs)
+
+    monkeypatch.setattr(accounts_repository, "load_account_graphs", track_graphs)
+    response = client.get("/api/accounts", params={"platform": "chatgpt", "page": 2, "page_size": 1})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["total"] == 4
+    assert [item["id"] for item in data["items"]] == [expected_id]
+    assert loaded_ids == {expected_id}
+
+
 def test_list_account_ids_respects_filters_and_sort_across_pages(client):
     first = _create_account(email="matching-first@example.com", extra={"region": "US"})
     second = _create_account(email="matching-second@example.com", extra={"region": "US"})
@@ -733,7 +762,8 @@ def test_v2_filters_codex_authorization_push_target_status_and_recent_times(clie
     ))
     assert [record.id for record in selected] == [authorized_id]
 
-    stats = client.get("/api/accounts/stats", params={"platform": "chatgpt"}).json()
+    stats = client.get("/api/accounts/stats", params={"platform": "chatgpt", "filter_only": True}).json()
+    assert stats["total"] == 3
     assert stats["codex_authorized"] == 1
     assert stats["codex_unauthorized"] == 2
     assert stats["push_failed"] == 2

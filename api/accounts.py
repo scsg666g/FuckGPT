@@ -183,8 +183,11 @@ def list_accounts(
 
 
 @router.get("/stats")
-def get_stats(platform: str = ""):
-    return {**service.get_stats(), **service.get_filter_stats(platform)}
+def get_stats(platform: str = "", filter_only: bool = False):
+    filter_stats = service.get_filter_stats(platform)
+    if filter_only:
+        return filter_stats
+    return {**service.get_stats(), **filter_stats}
 
 
 @router.get("/push-targets")

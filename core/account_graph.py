@@ -1337,7 +1337,9 @@ def _synthesize_overview(graph: dict[str, Any]) -> dict[str, Any]:
     return overview
 
 
-def load_account_graphs(session: Session, account_ids: list[int]) -> dict[int, dict[str, Any]]:
+def load_account_graphs(
+    session: Session, account_ids: list[int], *, for_filtering: bool = False
+) -> dict[int, dict[str, Any]]:
     normalized_ids = list(dict.fromkeys(int(account_id) for account_id in account_ids if int(account_id or 0) > 0))
     if not normalized_ids:
         return {}
@@ -1366,26 +1368,33 @@ def load_account_graphs(session: Session, account_ids: list[int]) -> dict[int, d
         select(AccountSecurityProfileModel).where(AccountSecurityProfileModel.account_id.in_(normalized_ids))
     ).all():
         graphs[int(item.account_id)]["security"] = _serialize_security(item)
-    usage_rows = session.exec(
-        select(AccountUsageSnapshotModel)
-        .where(AccountUsageSnapshotModel.account_id.in_(normalized_ids))
-        .order_by(AccountUsageSnapshotModel.checked_at.desc(), AccountUsageSnapshotModel.id.desc())
-    ).all()
-    for item in usage_rows:
-        account_id = int(item.account_id)
-        if not graphs[account_id]["usage"]:
-            graphs[account_id]["usage"] = _serialize_usage(item)
+    if not for_filtering:
+        usage_rows = session.exec(
+            select(AccountUsageSnapshotModel)
+            .where(AccountUsageSnapshotModel.account_id.in_(normalized_ids))
+            .order_by(AccountUsageSnapshotModel.checked_at.desc(), AccountUsageSnapshotModel.id.desc())
+        ).all()
+        for item in usage_rows:
+            account_id = int(item.account_id)
+            if not graphs[account_id]["usage"]:
+                graphs[account_id]["usage"] = _serialize_usage(item)
+        for item in session.exec(select(ProviderAccountModel).where(ProviderAccountModel.account_id.in_(normalized_ids))).all():
+            graphs[int(item.account_id)]["provider_accounts"].append(_serialize_provider_account(item))
     for item in session.exec(
         select(AccountCodexAuthModel).where(AccountCodexAuthModel.account_id.in_(normalized_ids))
     ).all():
         graphs[int(item.account_id)]["codex"] = _serialize_codex(item)
-    for item in session.exec(
-        select(AccountAuthCredentialModel).where(AccountAuthCredentialModel.account_id.in_(normalized_ids))
-    ).all():
+    credentials = select(AccountAuthCredentialModel).where(AccountAuthCredentialModel.account_id.in_(normalized_ids))
+    resources = select(ProviderResourceModel).where(ProviderResourceModel.account_id.in_(normalized_ids))
+    if for_filtering:
+        credentials = credentials.where(
+            AccountAuthCredentialModel.scope == "platform",
+            AccountAuthCredentialModel.credential_type == "identifier",
+        )
+        resources = resources.where(ProviderResourceModel.resource_type == "mailbox")
+    for item in session.exec(credentials.order_by(AccountAuthCredentialModel.id)).all():
         graphs[int(item.account_id)]["credentials"].append(_serialize_credential(item))
-    for item in session.exec(select(ProviderAccountModel).where(ProviderAccountModel.account_id.in_(normalized_ids))).all():
-        graphs[int(item.account_id)]["provider_accounts"].append(_serialize_provider_account(item))
-    for item in session.exec(select(ProviderResourceModel).where(ProviderResourceModel.account_id.in_(normalized_ids))).all():
+    for item in session.exec(resources.order_by(ProviderResourceModel.id)).all():
         graphs[int(item.account_id)]["provider_resources"].append(_serialize_provider_resource(item))
 
     canonical_mailboxes = _canonical_mailboxes(session, normalized_ids)
@@ -1405,7 +1414,13 @@ def load_account_graphs(session: Session, account_ids: list[int]) -> dict[int, d
             ),
             None,
         )
-        graph["overview"] = _synthesize_overview(graph)
+        if for_filtering:
+            graph["overview"] = {
+                "region": _text(status.get("region")),
+                "trial_end_time": int(subscription.get("trial_end_time") or 0),
+            }
+        else:
+            graph["overview"] = _synthesize_overview(graph)
     return graphs
 
 
@@ -1647,7 +1662,9 @@ def _remote_account_id(model: AccountModel, graph: dict[str, Any]) -> str:
     return _text(model.user_id)
 
 
-def build_account_view(model: AccountModel, graph: dict[str, Any]) -> dict[str, Any]:
+def build_account_view(
+    model: AccountModel, graph: dict[str, Any], *, include_display: bool = True
+) -> dict[str, Any]:
     """Build the only frontend-facing account projection.
 
     Authentication secret values and provider credential JSON are deliberately
@@ -1758,6 +1775,9 @@ def build_account_view(model: AccountModel, graph: dict[str, Any]) -> dict[str, 
         },
         "verification": {"mailbox": mailbox},
     }
+    if not include_display:
+        return view
+
     from core.account_display import build_account_view_display
 
     view["display"] = build_account_view_display(
