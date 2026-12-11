@@ -46,6 +46,7 @@ TASK_TYPE_PLATFORM_ACTION = "platform_action"
 TASK_TYPE_CODEX_OAUTH_BATCH = "codex_oauth_batch"
 TASK_TYPE_RELOGIN_BATCH = "relogin_batch"
 TASK_TYPE_ACCOUNT_PUSH = "account_push"
+CPA_SCHEDULED_PUSH_SOURCE = "cpa_schedule"
 
 TASK_STATUS_PENDING = "pending"
 TASK_STATUS_CLAIMED = "claimed"
@@ -2407,6 +2408,7 @@ def _execute_account_push_task(payload: dict[str, Any], logger: TaskLogger) -> N
             AccountExportSelection(platform=platform, ids=account_ids),
             target_key=target_key,
             payload_format=payload_format,
+            **({"only_unpushed": True} if payload.get("source") == CPA_SCHEDULED_PUSH_SOURCE else {}),
         )
     except Exception as exc:  # noqa: BLE001
         if logger.is_cancel_requested():

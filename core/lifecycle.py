@@ -214,17 +214,26 @@ class LifecycleManager:
         self._thread: threading.Thread | None = None
         self._next_validity_check = 0.0
         self._last_trial_check = 0.0
+        self._stop_event = threading.Event()
+        self._cpa_push_interval = 0
+        self._next_cpa_push = 0.0
 
     def start(self) -> None:
-        if self._running:
+        if self._thread and self._thread.is_alive():
             return
         self._running = True
+        self._stop_event.clear()
+        self._cpa_push_interval = 0
+        self._next_cpa_push = 0.0
         self._thread = threading.Thread(target=self._loop, daemon=True, name="lifecycle-manager")
         self._thread.start()
         print("[LifecycleManager] started")
 
     def stop(self) -> None:
         self._running = False
+        self._stop_event.set()
+        if self._thread:
+            self._thread.join(timeout=2)
 
     def _loop(self) -> None:
         while self._running:
@@ -236,9 +245,54 @@ class LifecycleManager:
                 self._schedule_validity_check(now)
             except Exception as exc:
                 print(f"[LifecycleManager] error: {exc}")
-            # Configuration changes do not need sub-second reaction time. A
-            # short interval avoids turning an idle app into a database poller.
-            time.sleep(5)
+            try:
+                self._schedule_cpa_push(time.monotonic())
+            except Exception as exc:
+                logger.warning("CPA 定时任务调度失败: %s", type(exc).__name__)
+            self._stop_event.wait(1 if self._cpa_push_interval else 5)
+
+    def _schedule_cpa_push(self, now: float) -> None:
+        from application.provider_settings import get_cpa_push_interval
+        from application.tasks import (
+            ACTIVE_TASK_STATUSES,
+            CPA_SCHEDULED_PUSH_SOURCE,
+            TASK_STATUS_PENDING,
+            TASK_TYPE_ACCOUNT_PUSH,
+            create_account_push_task,
+        )
+        from core.db import TaskModel
+        from infrastructure.accounts_repository import AccountsRepository
+        from infrastructure.provider_settings_repository import ProviderSettingsRepository
+        from providers.push.cpa import CPAPushProvider
+        from services.task_runtime import task_runtime
+
+        interval = get_cpa_push_interval()
+        if interval != self._cpa_push_interval:
+            self._cpa_push_interval = interval
+            self._next_cpa_push = now + interval
+        if not interval or now < self._next_cpa_push:
+            return
+        self._next_cpa_push = now + interval
+
+        with Session(engine) as session:
+            active = session.exec(
+                select(TaskModel)
+                .where(TaskModel.platform == "chatgpt", TaskModel.type == TASK_TYPE_ACCOUNT_PUSH)
+                .where(TaskModel.status.in_([TASK_STATUS_PENDING, *ACTIVE_TASK_STATUSES]))
+            ).all()
+        if any(task.get_payload().get("source") == CPA_SCHEDULED_PUSH_SOURCE for task in active):
+            return
+        account_ids = AccountsRepository().list_unpushed_ids("chatgpt", limit=50)
+        if not account_ids:
+            return
+        options = ProviderSettingsRepository().resolve_runtime_settings("push", "cpa")
+        if CPAPushProvider.from_config(options).configuration_error():
+            return
+        create_account_push_task(
+            platform="chatgpt", account_ids=account_ids, target_key="cpa",
+            payload_format="codex", source=CPA_SCHEDULED_PUSH_SOURCE,
+        )
+        task_runtime.wake_up()
 
     def _schedule_validity_check(self, now: float) -> None:
         from application.tasks import (

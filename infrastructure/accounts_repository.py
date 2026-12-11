@@ -296,6 +296,16 @@ class AccountsRepository:
             records = self._select_filtered_in_session(session, platform, filters, for_filtering=True)
             return [record.id for record in records]
 
+    def list_unpushed_ids(self, platform: str, *, limit: int) -> list[int]:
+        has_delivery = select(AccountPushDeliveryModel.id).where(
+            AccountPushDeliveryModel.account_id == AccountModel.id
+        ).exists()
+        with Session(engine) as session:
+            return list(session.exec(
+                select(AccountModel.id).where(AccountModel.platform == platform, ~has_delivery)
+                .order_by(AccountModel.id).limit(limit)
+            ).all())
+
     def filter_stats(self, platform: str) -> dict:
         with Session(engine) as session:
             models = session.exec(self._account_statement(platform).order_by(AccountModel.created_at.desc(), AccountModel.id.desc())).all()

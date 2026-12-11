@@ -1,14 +1,20 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
+from dataclasses import replace
+from threading import Lock
 
 from application.account_exports import make_cpa_payload, make_codex_inventory_payload, make_sub2api_payload
-from domain.accounts import AccountExportSelection, AccountRecord
+from application.provider_settings import get_cpa_push_interval
+from domain.accounts import AccountExportSelection, AccountFilters, AccountRecord
 from infrastructure.account_push_deliveries_repository import AccountPushDeliveriesRepository
 from infrastructure.accounts_repository import AccountsRepository
 from infrastructure.provider_definitions_repository import ProviderDefinitionsRepository
 from infrastructure.provider_settings_repository import ProviderSettingsRepository
 from providers.registry import create_provider, load_all
+
+_cpa_push_lock = Lock()
 
 
 class AccountPushService:
@@ -45,10 +51,21 @@ class AccountPushService:
         *,
         target_key: str = "",
         payload_format: str = "",
+        only_unpushed: bool = False,
     ) -> dict:
         resolved_key = target_key or self.settings.get_default_provider_key("push")
         if not resolved_key:
             raise ValueError("未配置已启用的推送目标，请先到设置 → 推送目标中配置")
+        with (_cpa_push_lock if resolved_key == "cpa" else nullcontext()):
+            return self._push_accounts(
+                selection, resolved_key=resolved_key, payload_format=payload_format, only_unpushed=only_unpushed,
+            )
+
+    def _push_accounts(
+        self, selection: AccountExportSelection, *, resolved_key: str, payload_format: str, only_unpushed: bool,
+    ) -> dict:
+        if only_unpushed and (resolved_key != "cpa" or not get_cpa_push_interval()):
+            return self._report(resolved_key, "CPA（CLIProxyAPI）", "codex", [])
         setting = self.settings.get_by_key("push", resolved_key)
         if not setting or not setting.enabled:
             raise ValueError("推送目标不存在或未启用")
@@ -65,8 +82,14 @@ class AccountPushService:
             allowed_formats = {"codex", "sub2api"}
         if selected_format not in allowed_formats:
             raise ValueError(f"不支持的推送格式: {selected_format}")
+        if only_unpushed:
+            filters = replace(selection.filters or AccountFilters(), push_status="not_pushed", push_target="")
+            selection = replace(selection, filters=filters)
         records = self.accounts.select_for_export(selection)
+        label = setting.display_name or definition.label or resolved_key
         if not records:
+            if only_unpushed:
+                return self._report(resolved_key, label, selected_format, [])
             raise ValueError("没有可推送的账号")
 
         load_all()
@@ -75,7 +98,6 @@ class AccountPushService:
         if configuration_error:
             raise ValueError(configuration_error)
 
-        label = setting.display_name or definition.label or resolved_key
         self.deliveries.mark_pending(
             [record.id for record in records],
             target_key=resolved_key,
@@ -123,6 +145,10 @@ class AccountPushService:
                 results.append(future.result())
         results.sort(key=lambda item: item["account_id"])
         self.deliveries.record_results(results, target_key=resolved_key)
+        return self._report(resolved_key, label, selected_format, results)
+
+    @staticmethod
+    def _report(resolved_key: str, label: str, selected_format: str, results: list[dict]) -> dict:
         succeeded = sum(1 for result in results if result["ok"])
         return {
             "ok": succeeded == len(results),

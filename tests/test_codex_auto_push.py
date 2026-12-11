@@ -2,12 +2,18 @@ from __future__ import annotations
 
 import threading
 
+import pytest
 from sqlmodel import Session, select
 
 from application import tasks as tasks_module
+from application.account_pushes import AccountPushService
+from application.provider_settings import CPA_PUSH_INTERVAL_KEY, ProviderSettingsService
 from core.base_platform import Account
-from core.db import TaskModel, engine, save_account
+from core.db import AccountPushDeliveryModel, TaskModel, engine, save_account
+from core.lifecycle import LifecycleManager
+from domain.accounts import AccountExportSelection
 from domain.actions import ActionExecutionResult
+from infrastructure.account_push_deliveries_repository import AccountPushDeliveriesRepository
 from infrastructure.provider_definitions_repository import ProviderDefinitionsRepository
 from infrastructure.provider_settings_repository import ProviderSettingsRepository
 
@@ -68,7 +74,7 @@ def _configure_nvtokens(*, auto_push: bool, enabled: bool = True) -> None:
     )
 
 
-def _configure_cpa(*, auto_push: bool, enabled: bool = True) -> None:
+def _configure_cpa(*, auto_push: bool, enabled: bool = True, interval: str = "0") -> None:
     ProviderDefinitionsRepository().ensure_seeded()
     ProviderSettingsRepository().save(
         setting_id=None,
@@ -81,6 +87,7 @@ def _configure_cpa(*, auto_push: bool, enabled: bool = True) -> None:
         config={
             "cpa_api_url": "http://127.0.0.1:8317",
             "cpa_auto_push_after_codex_oauth": "true" if auto_push else "false",
+            CPA_PUSH_INTERVAL_KEY: interval,
         },
         auth={"cpa_api_key": "management-secret"},
         metadata={},
@@ -93,10 +100,77 @@ def _create_account(email: str = "oauth@example.com"):
         email=email,
         password="Password123!",
         extra={
+            "codex_account_id": "example-account",
             "codex_access_token": "codex-access",
             "codex_refresh_token": "codex-refresh",
         },
     ))
+
+
+def test_scheduled_cpa_push_uses_existing_delivery_checks_and_stops_at_zero(monkeypatch):
+    _configure_cpa(auto_push=False)
+    lifecycle = LifecycleManager()
+    manual = _create_account("manual@example.com")
+    automatic = _create_account("scheduled@example.com")
+    other = _create_account("other-target@example.com")
+    failed = _create_account("failed@example.com")
+    deliveries = AccountPushDeliveriesRepository()
+    for account, target in ((other, "nvtokens"), (failed, "cpa")):
+        deliveries.mark_pending([account.id], target_key=target, target_label=target, payload_format="codex")
+        deliveries.record_results([{"account_id": account.id, "ok": account.id == other.id}], target_key=target)
+
+    uploads = []
+
+    def post(url, *, headers, content, timeout):
+        uploads.append(url)
+        assert headers["authorization"] == "Bearer management-secret"
+        return type("Response", (), {"status_code": 200})()
+
+    monkeypatch.setattr("providers.push.cpa.httpx.post", post)
+
+    def queued():
+        with Session(engine) as session:
+            return session.exec(select(TaskModel).where(TaskModel.type == tasks_module.TASK_TYPE_ACCOUNT_PUSH)).all()
+
+    lifecycle._schedule_cpa_push(10)
+    assert queued() == []
+    _configure_cpa(auto_push=False, interval="2")
+    lifecycle._schedule_cpa_push(11)
+    lifecycle._schedule_cpa_push(12)
+    assert queued() == []
+    lifecycle._schedule_cpa_push(13)
+    lifecycle._schedule_cpa_push(15)
+    task, = queued()
+    payload = task.get_payload()
+    assert payload["account_ids"] == [manual.id, automatic.id]
+    assert payload["target_key"] == "cpa"
+
+    AccountPushService().push_accounts(AccountExportSelection(platform="chatgpt", ids=[manual.id]), target_key="cpa")
+    logger = _FakeLogger()
+    tasks_module._execute_account_push_task(payload, logger)
+    assert logger.finished == (tasks_module.TASK_STATUS_SUCCEEDED, "")
+    assert [row["account_id"] for row in logger.result_data["results"]] == [automatic.id]
+    assert len(uploads) == 2
+    with Session(engine) as session:
+        pushed = session.exec(select(AccountPushDeliveryModel).where(
+            AccountPushDeliveryModel.account_id == automatic.id,
+            AccountPushDeliveryModel.target_key == "cpa",
+        )).one()
+        assert pushed.status == "success"
+
+    _configure_cpa(auto_push=False, interval="0")
+    logger = _FakeLogger()
+    tasks_module._execute_account_push_task(payload, logger)
+    assert logger.result_data["results"] == []
+    assert len(uploads) == 2
+
+
+def test_cpa_schedule_setting_rejects_fractional_seconds():
+    _configure_cpa(auto_push=False)
+    with pytest.raises(ValueError, match="定时推送间隔"):
+        ProviderSettingsService().save_setting({
+            "provider_type": "push", "provider_key": "cpa", "config": {CPA_PUSH_INTERVAL_KEY: "1.5"},
+        })
 
 
 def test_nvtokens_auto_push_toggle_defaults_to_false():

@@ -263,6 +263,15 @@ function EditModal({
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleSave = async () => {
+    for (const field of fields) {
+      if (field.type !== 'number') continue
+      const raw = (form[field.key] || '').trim()
+      const value = Number(raw)
+      if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value < (field.min ?? 0)) {
+        setTestResult({ ok: false, error: `请为「${field.label}」填写有效的非负整数` })
+        return
+      }
+    }
     const { config, auth } = splitFormValues()
     setSaving(true)
     try {
@@ -331,7 +340,7 @@ function EditModal({
             const sk = `${provider.value}:${field.key}`
             return (
               <div key={field.key}>
-                <label className="mb-1.5 block text-sm font-medium text-[var(--text-secondary)]">{field.label}</label>
+                <label htmlFor={field.type === 'number' ? sk : undefined} className="mb-1.5 block text-sm font-medium text-[var(--text-secondary)]">{field.label}</label>
                 {field.hint && <p className="mb-1.5 text-xs text-[var(--text-muted)]">{field.hint}</p>}
                 <div className="relative">
                   {field.type === 'toggle' ? (
@@ -372,6 +381,10 @@ function EditModal({
                     <select value={form[field.key] || ''} onChange={e => setForm(f => ({ ...f, [field.key]: e.target.value }))} className="control-surface appearance-none">
                       {field.options.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
                     </select>
+                  ) : field.type === 'number' ? (
+                    <input id={sk} type="number" min={field.min} step={1}
+                      value={form[field.key] || ''} onChange={e => setForm(f => ({ ...f, [field.key]: e.target.value }))}
+                      placeholder={field.placeholder || ''} className="control-surface" />
                   ) : field.type === 'textarea' ? (
                     <textarea
                       value={form[field.key] || ''}

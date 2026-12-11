@@ -13,7 +13,8 @@ export type ProviderField = {
   secret?: boolean
   category?: string
   hint?: string
-  type?: 'text' | 'select' | 'textarea' | 'toggle' | 'async-select'
+  type?: 'text' | 'number' | 'select' | 'textarea' | 'toggle' | 'async-select'
+  min?: number
   options?: Array<{ value: string; label: string }>
   asyncUrl?: string
   asyncValueKey?: string

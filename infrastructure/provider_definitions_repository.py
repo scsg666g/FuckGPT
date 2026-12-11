@@ -971,6 +971,16 @@ _BUILTIN_DEFINITIONS: list[dict] = [
                 "hint": "Codex OAuth 成功并保存凭据后，在后台推送到 CPA；关闭则只保留本地授权。",
             },
             {
+                "key": "cpa_push_interval_seconds",
+                "label": "定时推送间隔（秒）",
+                "type": "number",
+                "min": 0,
+                "default_value": "0",
+                "placeholder": "0",
+                "category": "connection",
+                "hint": "0 为关闭。CPA 启用时，按间隔检查 ChatGPT 账号页的「未推送」记录并推送。",
+            },
+            {
                 "key": "cpa_timeout",
                 "label": "请求超时秒",
                 "default_value": "30",
