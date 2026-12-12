@@ -1,30 +1,51 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from infrastructure.provider_definitions_repository import ProviderDefinitionsRepository
 from infrastructure.provider_settings_repository import ProviderSettingsRepository
 
 CPA_PUSH_INTERVAL_KEY = "cpa_push_interval_seconds"
-CPA_PUSH_INTERVAL_MAX = 2**53 - 1
+CPA_PUSH_BATCH_SIZE_KEY = "cpa_push_batch_size"
+CPA_PUSH_BATCH_DELAY_KEY = "cpa_push_batch_delay_seconds"
+_CPA_PUSH_NUMBER_FIELDS = {
+    CPA_PUSH_INTERVAL_KEY: "定时推送间隔",
+    CPA_PUSH_BATCH_SIZE_KEY: "每批推送数量",
+    CPA_PUSH_BATCH_DELAY_KEY: "批次间隔",
+}
 
 
-def parse_cpa_push_interval(value: str | None) -> int:
+def _parse_cpa_push_number(config: dict, key: str) -> int:
+    value = config.get(key)
     raw = "0" if value is None else str(value).strip()
     digits = raw.lstrip("0")
     if raw.isascii() and raw.isdecimal() and len(digits) <= 16:
-        seconds = int(digits or "0")
-        if seconds <= CPA_PUSH_INTERVAL_MAX:
-            return seconds
-    raise ValueError("定时推送间隔须填写有效的非负整数秒")
+        number = int(digits or "0")
+        if number <= 2**53 - 1:
+            return number
+    raise ValueError(f"{_CPA_PUSH_NUMBER_FIELDS[key]}须填写有效的非负整数")
 
 
-def get_cpa_push_interval() -> int:
+@dataclass(frozen=True)
+class CPAPushSchedule:
+    interval: int = 0
+    batch_size: int = 0
+    batch_delay: int = 0
+
+
+def get_cpa_push_schedule() -> CPAPushSchedule:
     setting = ProviderSettingsRepository().get_by_key("push", "cpa")
     if not setting or not setting.enabled:
-        return 0
+        return CPAPushSchedule()
+    config = setting.get_config()
     try:
-        return parse_cpa_push_interval(setting.get_config().get(CPA_PUSH_INTERVAL_KEY))
+        return CPAPushSchedule(
+            interval=_parse_cpa_push_number(config, CPA_PUSH_INTERVAL_KEY),
+            batch_size=_parse_cpa_push_number(config, CPA_PUSH_BATCH_SIZE_KEY),
+            batch_delay=_parse_cpa_push_number(config, CPA_PUSH_BATCH_DELAY_KEY),
+        )
     except ValueError:
-        return 0
+        return CPAPushSchedule()
 
 
 class ProviderSettingsService:
@@ -39,8 +60,9 @@ class ProviderSettingsService:
     def save_setting(self, payload: dict) -> dict:
         config = dict(payload.get("config") or {})
         if (payload.get("provider_type"), payload.get("provider_key")) == ("push", "cpa"):
-            if CPA_PUSH_INTERVAL_KEY in config:
-                config[CPA_PUSH_INTERVAL_KEY] = str(parse_cpa_push_interval(config[CPA_PUSH_INTERVAL_KEY]))
+            for key in _CPA_PUSH_NUMBER_FIELDS:
+                if key in config:
+                    config[key] = str(_parse_cpa_push_number(config, key))
         item = self.repository.save(
             setting_id=payload.get("id"),
             provider_type=str(payload.get("provider_type") or ""),

@@ -7,11 +7,13 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
+from sqlalchemy import func
 from sqlmodel import Session, select
 
 from core.account_graph import load_account_graphs, patch_account_graph
 from core.base_platform import AccountStatus, RegisterConfig
 from core.db import AccountModel, AccountSubscriptionModel, engine
+from core.datetime_utils import ensure_utc_datetime
 from core.platform_accounts import build_platform_account
 from core.registry import get
 
@@ -217,6 +219,7 @@ class LifecycleManager:
         self._stop_event = threading.Event()
         self._cpa_push_interval = 0
         self._next_cpa_push = 0.0
+        self._cpa_push_backlog = False
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -225,6 +228,7 @@ class LifecycleManager:
         self._stop_event.clear()
         self._cpa_push_interval = 0
         self._next_cpa_push = 0.0
+        self._cpa_push_backlog = False
         self._thread = threading.Thread(target=self._loop, daemon=True, name="lifecycle-manager")
         self._thread.start()
         print("[LifecycleManager] started")
@@ -252,12 +256,11 @@ class LifecycleManager:
             self._stop_event.wait(1 if self._cpa_push_interval else 5)
 
     def _schedule_cpa_push(self, now: float) -> None:
-        from application.provider_settings import get_cpa_push_interval
+        from application.provider_settings import get_cpa_push_schedule
         from application.tasks import (
-            ACTIVE_TASK_STATUSES,
             CPA_SCHEDULED_PUSH_SOURCE,
-            TASK_STATUS_PENDING,
             TASK_TYPE_ACCOUNT_PUSH,
+            TERMINAL_TASK_STATUSES,
             create_account_push_task,
         )
         from core.db import TaskModel
@@ -266,28 +269,45 @@ class LifecycleManager:
         from providers.push.cpa import CPAPushProvider
         from services.task_runtime import task_runtime
 
-        interval = get_cpa_push_interval()
+        schedule = get_cpa_push_schedule()
+        interval = schedule.interval
         if interval != self._cpa_push_interval:
             self._cpa_push_interval = interval
             self._next_cpa_push = now + interval
-        if not interval or now < self._next_cpa_push:
+        if not interval:
+            self._cpa_push_backlog = False
             return
-        self._next_cpa_push = now + interval
+        if not self._cpa_push_backlog and now < self._next_cpa_push:
+            return
 
         with Session(engine) as session:
-            active = session.exec(
+            previous = session.exec(
                 select(TaskModel)
                 .where(TaskModel.platform == "chatgpt", TaskModel.type == TASK_TYPE_ACCOUNT_PUSH)
-                .where(TaskModel.status.in_([TASK_STATUS_PENDING, *ACTIVE_TASK_STATUSES]))
-            ).all()
-        if any(task.get_payload().get("source") == CPA_SCHEDULED_PUSH_SOURCE for task in active):
-            return
-        account_ids = AccountsRepository().list_unpushed_ids("chatgpt", limit=50)
+                .where(func.json_extract(TaskModel.payload_json, "$.source") == CPA_SCHEDULED_PUSH_SOURCE)
+                .order_by(TaskModel.created_at.desc(), TaskModel.id.desc()).limit(1)
+            ).first()
+        if previous:
+            if previous.status not in TERMINAL_TASK_STATUSES:
+                return
+            finished_at = ensure_utc_datetime(previous.finished_at)
+            if schedule.batch_delay and finished_at:
+                elapsed = (_utcnow() - finished_at).total_seconds()
+                if elapsed < schedule.batch_delay:
+                    return
+
+        self._next_cpa_push = now + interval
+        limit = schedule.batch_size + 1 if schedule.batch_size else None
+        account_ids = AccountsRepository().list_unpushed_ids("chatgpt", limit=limit)
+        self._cpa_push_backlog = False
         if not account_ids:
             return
         options = ProviderSettingsRepository().resolve_runtime_settings("push", "cpa")
         if CPAPushProvider.from_config(options).configuration_error():
             return
+        if schedule.batch_size:
+            self._cpa_push_backlog = len(account_ids) > schedule.batch_size
+            account_ids = account_ids[:schedule.batch_size]
         create_account_push_task(
             platform="chatgpt", account_ids=account_ids, target_key="cpa",
             payload_format="codex", source=CPA_SCHEDULED_PUSH_SOURCE,

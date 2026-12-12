@@ -6,7 +6,7 @@ from dataclasses import replace
 from threading import Lock
 
 from application.account_exports import make_cpa_payload, make_codex_inventory_payload, make_sub2api_payload
-from application.provider_settings import get_cpa_push_interval
+from application.provider_settings import get_cpa_push_schedule
 from domain.accounts import AccountExportSelection, AccountFilters, AccountRecord
 from infrastructure.account_push_deliveries_repository import AccountPushDeliveriesRepository
 from infrastructure.accounts_repository import AccountsRepository
@@ -64,7 +64,8 @@ class AccountPushService:
     def _push_accounts(
         self, selection: AccountExportSelection, *, resolved_key: str, payload_format: str, only_unpushed: bool,
     ) -> dict:
-        if only_unpushed and (resolved_key != "cpa" or not get_cpa_push_interval()):
+        schedule = get_cpa_push_schedule() if only_unpushed else None
+        if schedule and (resolved_key != "cpa" or not schedule.interval):
             return self._report(resolved_key, "CPA（CLIProxyAPI）", "codex", [])
         setting = self.settings.get_by_key("push", resolved_key)
         if not setting or not setting.enabled:
@@ -86,6 +87,8 @@ class AccountPushService:
             filters = replace(selection.filters or AccountFilters(), push_status="not_pushed", push_target="")
             selection = replace(selection, filters=filters)
         records = self.accounts.select_for_export(selection)
+        if schedule and schedule.batch_size:
+            records = sorted(records, key=lambda record: record.id)[:schedule.batch_size]
         label = setting.display_name or definition.label or resolved_key
         if not records:
             if only_unpushed:

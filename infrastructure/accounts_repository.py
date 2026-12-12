@@ -296,7 +296,7 @@ class AccountsRepository:
             records = self._select_filtered_in_session(session, platform, filters, for_filtering=True)
             return [record.id for record in records]
 
-    def list_unpushed_ids(self, platform: str, *, limit: int) -> list[int]:
+    def list_unpushed_ids(self, platform: str, *, limit: int | None = None) -> list[int]:
         has_delivery = select(AccountPushDeliveryModel.id).where(
             AccountPushDeliveryModel.account_id == AccountModel.id
         ).exists()

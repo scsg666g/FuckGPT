@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import threading
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlmodel import Session, select
 
 from application import tasks as tasks_module
 from application.account_pushes import AccountPushService
-from application.provider_settings import CPA_PUSH_INTERVAL_KEY, ProviderSettingsService
+from application.provider_settings import (
+    CPA_PUSH_BATCH_DELAY_KEY,
+    CPA_PUSH_BATCH_SIZE_KEY,
+    CPA_PUSH_INTERVAL_KEY,
+    ProviderSettingsService,
+)
 from core.base_platform import Account
 from core.db import AccountPushDeliveryModel, TaskModel, engine, save_account
 from core.lifecycle import LifecycleManager
@@ -74,7 +80,9 @@ def _configure_nvtokens(*, auto_push: bool, enabled: bool = True) -> None:
     )
 
 
-def _configure_cpa(*, auto_push: bool, enabled: bool = True, interval: str = "0") -> None:
+def _configure_cpa(
+    *, auto_push: bool, enabled: bool = True, interval: str = "0", batch_size: str = "0", batch_delay: str = "0",
+) -> None:
     ProviderDefinitionsRepository().ensure_seeded()
     ProviderSettingsRepository().save(
         setting_id=None,
@@ -88,6 +96,8 @@ def _configure_cpa(*, auto_push: bool, enabled: bool = True, interval: str = "0"
             "cpa_api_url": "http://127.0.0.1:8317",
             "cpa_auto_push_after_codex_oauth": "true" if auto_push else "false",
             CPA_PUSH_INTERVAL_KEY: interval,
+            CPA_PUSH_BATCH_SIZE_KEY: batch_size,
+            CPA_PUSH_BATCH_DELAY_KEY: batch_delay,
         },
         auth={"cpa_api_key": "management-secret"},
         metadata={},
@@ -165,12 +175,58 @@ def test_scheduled_cpa_push_uses_existing_delivery_checks_and_stops_at_zero(monk
     assert len(uploads) == 2
 
 
-def test_cpa_schedule_setting_rejects_fractional_seconds():
+@pytest.mark.parametrize("key", [CPA_PUSH_INTERVAL_KEY, CPA_PUSH_BATCH_SIZE_KEY, CPA_PUSH_BATCH_DELAY_KEY])
+def test_cpa_schedule_fields_reject_fractional_values(key):
     _configure_cpa(auto_push=False)
-    with pytest.raises(ValueError, match="定时推送间隔"):
+    with pytest.raises(ValueError, match="非负整数"):
         ProviderSettingsService().save_setting({
-            "provider_type": "push", "provider_key": "cpa", "config": {CPA_PUSH_INTERVAL_KEY: "1.5"},
+            "provider_type": "push", "provider_key": "cpa", "config": {key: "1.5"},
         })
+
+
+@pytest.mark.parametrize("delay", [0, 5])
+def test_scheduled_cpa_push_batches_wait_after_completion(monkeypatch, delay):
+    _configure_cpa(auto_push=False, interval="60", batch_size="2", batch_delay=str(delay))
+    first, second, third = [_create_account(f"batch-{i}@example.com") for i in range(3)]
+    lifecycle = LifecycleManager()
+    finished_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    wall_time = finished_at
+    monkeypatch.setattr("core.lifecycle._utcnow", lambda: wall_time)
+
+    def queued():
+        with Session(engine) as session:
+            return session.exec(select(TaskModel).order_by(TaskModel.created_at)).all()
+
+    lifecycle._schedule_cpa_push(0)
+    lifecycle._schedule_cpa_push(60)
+    lifecycle._schedule_cpa_push(61)
+    batch, = queued()
+    assert batch.get_payload()["account_ids"] == [first.id, second.id]
+    deliveries = AccountPushDeliveriesRepository()
+    deliveries.mark_pending([first.id, second.id], target_key="cpa", target_label="CPA", payload_format="codex")
+    with Session(engine) as session:
+        model = session.get(TaskModel, batch.id)
+        model.status = tasks_module.TASK_STATUS_SUCCEEDED
+        model.finished_at = finished_at
+        session.commit()
+    if delay:
+        wall_time = finished_at + timedelta(seconds=delay - 1)
+        lifecycle._schedule_cpa_push(62 + delay - 1)
+        assert len(queued()) == 1
+    wall_time = finished_at + timedelta(seconds=delay)
+    lifecycle._schedule_cpa_push(62 + delay)
+    assert [task.get_payload()["account_ids"] for task in queued()] == [[first.id, second.id], [third.id]]
+
+
+def test_zero_batch_size_has_no_previous_fifty_account_cap():
+    _configure_cpa(auto_push=False, interval="2")
+    ids = [_create_account(f"all-{i}@example.com").id for i in range(51)]
+    lifecycle = LifecycleManager()
+    lifecycle._schedule_cpa_push(0)
+    lifecycle._schedule_cpa_push(2)
+    with Session(engine) as session:
+        task = session.exec(select(TaskModel)).one()
+        assert task.get_payload()["account_ids"] == ids
 
 
 def test_nvtokens_auto_push_toggle_defaults_to_false():
