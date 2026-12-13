@@ -21,7 +21,7 @@ from urllib.parse import urlparse, urlunparse
 
 import requests
 
-from core.base_mailbox import BaseMailbox, MailboxAccount, _extract_verification_link
+from core.base_mailbox import BaseMailbox, MailboxAccount, MailboxCodeTimeout, _extract_verification_link
 
 
 DEFAULT_STATE_FILE = Path(__file__).resolve().parent.parent / "data" / ".api_mailbox_pool_state.json"
@@ -565,7 +565,7 @@ class ApiMailboxPool(BaseMailbox):
             if self.poll_interval > 0:
                 self._sleep_interruptibly(self.poll_interval)
         suffix = f"，最后错误: {last_error}" if last_error else ""
-        raise TimeoutError(f"等待 API 邮箱验证码超时 ({timeout}s){suffix}")
+        raise MailboxCodeTimeout(f"等待 API 邮箱验证码超时 ({timeout}s){suffix}")
 
     def wait_for_link(
         self,

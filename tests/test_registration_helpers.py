@@ -1,5 +1,9 @@
 from types import SimpleNamespace
+from unittest.mock import Mock
 
+import pytest
+
+from core.base_mailbox import MailboxCodeTimeout
 from core.registration.helpers import build_otp_callback
 from core.registration.models import RegistrationContext
 
@@ -40,4 +44,20 @@ def test_otp_callback_refreshes_mail_baseline_before_resend():
 
     assert callback() == "654321"
     assert mailbox.wait_calls[-1]["before_ids"] == {"message-1"}
+
+
+def test_registration_records_only_mailbox_code_deadlines_and_clears_on_recovery():
+    mailbox = Mock()
+    platform = SimpleNamespace(mailbox=mailbox, mailbox_code_timeout="")
+    context = SimpleNamespace(platform=platform, identity=SimpleNamespace(mailbox_account=object()), log=lambda _: None)
+    callback = build_otp_callback(context)
+    mailbox.wait_for_code.side_effect = [TimeoutError("network"), MailboxCodeTimeout("code deadline"), "654321"]
+    with pytest.raises(TimeoutError, match="network"):
+        callback()
+    assert platform.mailbox_code_timeout == ""
+    with pytest.raises(MailboxCodeTimeout):
+        callback()
+    assert platform.mailbox_code_timeout == "code deadline"
+    assert callback() == "654321"
+    assert platform.mailbox_code_timeout == ""
 

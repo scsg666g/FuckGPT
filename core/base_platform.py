@@ -108,6 +108,8 @@ class BasePlatform(ABC):
     def _prepare_registration_password(self, password: str | None) -> str | None:
         return password or self._make_random_password()
 
+    mailbox_code_timeout: str = ""
+
     def _should_require_identity_email(self) -> bool:
         return self._get_identity_provider_name() != "oauth_browser"
 
@@ -143,6 +145,7 @@ class BasePlatform(ABC):
         )
 
     def register(self, email: str = None, password: str = None) -> Account:
+        self.mailbox_code_timeout = ""
         self.raise_if_cancelled()
         resolved_password = self._prepare_registration_password(password)
         identity = self._resolve_identity(email, require_email=self._should_require_identity_email())

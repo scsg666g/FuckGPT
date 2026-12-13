@@ -20,7 +20,7 @@ from urllib.parse import quote, urlsplit
 
 import requests
 
-from core.base_mailbox import BaseMailbox, MailboxAccount, _extract_verification_link
+from core.base_mailbox import BaseMailbox, MailboxAccount, MailboxCodeTimeout, _extract_verification_link
 
 
 EMAIL_PATTERN = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
@@ -298,7 +298,7 @@ class RemoteMailbox(BaseMailbox):
             if remaining > 0:
                 self._sleep(min(self.poll_interval, remaining))
         suffix = f"，最后错误: {last_error}" if last_error else ""
-        raise TimeoutError(f"等待邮箱验证码超时 ({int(timeout)}s){suffix}")
+        raise MailboxCodeTimeout(f"等待邮箱验证码超时 ({int(timeout)}s){suffix}")
 
     def wait_for_link(
         self,

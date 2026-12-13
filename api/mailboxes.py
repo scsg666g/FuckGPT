@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from core.api_mailbox import ApiMailboxPool, ApiMailboxPoolEmptyError
+from core.mailbox_lifecycle import MailboxAllocationLifecycle
 from core.mailbox_store import (
     ACCOUNT_MAILBOX_LINKS_FILE,
     MAILBOX_ACCOUNTS_FILE,
@@ -89,7 +90,7 @@ def list_mailbox_resources(summary: bool = False):
         fields = (
             "id", "mailbox_account_id", "mailbox_address_id", "address", "address_type", "provider",
             "parent_email", "login_account", "status", "chatgpt_account_id", "chatgpt_account_email",
-            "created_at", "updated_at",
+            "created_at", "updated_at", "allocation_id",
         )
         items = [{key: item.get(key) for key in fields} for item in items]
     config = ProviderSettingsRepository().resolve_runtime_settings("mailbox", "api_mailbox")
@@ -173,6 +174,17 @@ def release_mailbox_address(mailbox_address_id: str):
     if not item:
         raise HTTPException(404, "邮箱地址不存在")
     return item
+
+
+@router.post("/addresses/{mailbox_address_id}/restore")
+def restore_reviewed_mailbox(mailbox_address_id: str, allocation_id: str):
+    lifecycle = MailboxAllocationLifecycle()
+    resource_id = lifecycle.parse_public_resource_id(mailbox_address_id)
+    if resource_id is None:
+        raise HTTPException(404, "邮箱资源不存在")
+    if not lifecycle.restore_reviewed(resource_id, allocation_id):
+        raise HTTPException(409, "邮箱复核状态已变化，请刷新列表")
+    return {"ok": True}
 
 
 @router.get("/addresses/{mailbox_address_id}/messages")

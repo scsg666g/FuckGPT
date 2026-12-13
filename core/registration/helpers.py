@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from core.base_mailbox import MailboxCodeTimeout
+
 from .errors import BrowserReuseRequiredError, IdentityResolutionError, RegistrationUnsupportedError
 from .models import RegistrationContext
 
@@ -71,7 +73,13 @@ def build_otp_callback(
             kwargs["timeout"] = timeout
         if code_pattern:
             kwargs["code_pattern"] = code_pattern
-        code = mailbox.wait_for_code(mail_acct, **kwargs)
+        try:
+            code = mailbox.wait_for_code(mail_acct, **kwargs)
+        except MailboxCodeTimeout as exc:
+            # Isolated browser workers can wrap the exception before it reaches the task.
+            ctx.platform.mailbox_code_timeout = str(exc)
+            raise
+        ctx.platform.mailbox_code_timeout = ""
         _raise_if_cancelled(ctx.platform)
         if code:
             ctx.log(f"{success_label}已获取")

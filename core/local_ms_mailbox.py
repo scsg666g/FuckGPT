@@ -24,7 +24,7 @@ from pathlib import Path
 
 import requests
 
-from core.base_mailbox import BaseMailbox, MailboxAccount, _extract_verification_link
+from core.base_mailbox import BaseMailbox, MailboxAccount, MailboxCodeTimeout, _extract_verification_link
 
 
 GRAPH_TOKEN_URL = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
@@ -653,7 +653,7 @@ class LocalMicrosoftMailboxPool(BaseMailbox):
             for _ in range(5):
                 self.raise_if_cancelled()
                 time.sleep(1)
-        raise TimeoutError(f"等待验证码超时 ({timeout}s)")
+        raise MailboxCodeTimeout(f"等待验证码超时 ({timeout}s)")
 
     def wait_for_link(
         self,

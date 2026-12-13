@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import delete
+from sqlalchemy import delete, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, select
@@ -35,14 +35,17 @@ RESOURCE_ALLOCATED = "allocated"
 RESOURCE_BOUND = "bound"
 RESOURCE_EXPIRED = "expired"
 RESOURCE_ARCHIVED = "archived"
+RESOURCE_PENDING_REVIEW = "pending_review"
 
 ALLOCATION_ACTIVE = "active"
 ALLOCATION_SUCCEEDED = "succeeded"
 ALLOCATION_FAILED = "failed"
+ALLOCATION_CODE_TIMEOUT = "code_timeout"
 ALLOCATION_CANCELLED = "cancelled"
 ALLOCATION_INTERRUPTED = "interrupted"
 
 TERMINAL_ALLOCATION_STATUSES = {
+    ALLOCATION_CODE_TIMEOUT,
     ALLOCATION_SUCCEEDED,
     ALLOCATION_FAILED,
     ALLOCATION_CANCELLED,
@@ -310,7 +313,7 @@ class MailboxAllocationLifecycle:
         session.flush()
 
     def release(self, allocation_id: str, *, outcome: str, reason: str = "") -> bool:
-        if outcome not in {ALLOCATION_FAILED, ALLOCATION_CANCELLED, ALLOCATION_INTERRUPTED}:
+        if outcome not in {ALLOCATION_FAILED, ALLOCATION_CODE_TIMEOUT, ALLOCATION_CANCELLED, ALLOCATION_INTERRUPTED}:
             raise ValueError(f"无效的邮箱释放结果: {outcome}")
         now = _utcnow()
         with Session(db.engine) as session:
@@ -326,11 +329,12 @@ class MailboxAllocationLifecycle:
             allocation.updated_at = now
             session.add(allocation)
             if resource and resource.status == RESOURCE_ALLOCATED:
-                resource.status = (
-                    RESOURCE_ARCHIVED
-                    if resource.get_metadata().get("existing_account")
-                    else RESOURCE_AVAILABLE
-                )
+                if resource.get_metadata().get("existing_account"):
+                    resource.status = RESOURCE_ARCHIVED
+                elif outcome == ALLOCATION_CODE_TIMEOUT:
+                    resource.status = RESOURCE_PENDING_REVIEW
+                else:
+                    resource.status = RESOURCE_AVAILABLE
                 resource.updated_at = now
                 session.add(resource)
             session.commit()
@@ -751,6 +755,28 @@ class MailboxAllocationLifecycle:
             session.add(resource)
             session.commit()
             return True
+
+    def restore_reviewed(self, resource_id: int, allocation_id: str) -> bool:
+        """Restore only the timed-out allocation the operator actually reviewed."""
+        latest_allocation = (
+            select(MailboxAllocationModel.id)
+            .where(MailboxAllocationModel.resource_id == resource_id)
+            .order_by(MailboxAllocationModel.started_at.desc(), MailboxAllocationModel.id.desc())
+            .limit(1)
+            .scalar_subquery()
+        )
+        with Session(db.engine) as session:
+            result = session.execute(
+                update(MailboxResourceModel)
+                .where(
+                    MailboxResourceModel.id == resource_id,
+                    MailboxResourceModel.status == RESOURCE_PENDING_REVIEW,
+                    latest_allocation == allocation_id,
+                )
+                .values(status=RESOURCE_AVAILABLE, updated_at=_utcnow())
+            )
+            session.commit()
+            return result.rowcount == 1
 
     def release_resource(self, resource_id: int, *, reason: str = "用户释放") -> bool:
         with Session(db.engine) as session:

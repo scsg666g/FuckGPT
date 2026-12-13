@@ -19,6 +19,7 @@ from core.db import (
 )
 from core.mailbox_lifecycle import (
     ALLOCATION_CANCELLED,
+    ALLOCATION_CODE_TIMEOUT,
     ALLOCATION_FAILED,
     ALLOCATION_INTERRUPTED,
     MailboxAllocationLifecycle,
@@ -27,6 +28,7 @@ from core.mailbox_lifecycle import (
     RESOURCE_ALLOCATED,
     RESOURCE_AVAILABLE,
     RESOURCE_BOUND,
+    RESOURCE_PENDING_REVIEW,
 )
 from core.db import save_account
 
@@ -87,6 +89,26 @@ def test_failed_allocation_keeps_history_and_returns_resource_immediately():
         attempt_id="task-2:worker_1",
     )
     assert second.resource_id == allocation.resource_id
+
+
+def test_timed_out_mailbox_requires_review_of_latest_allocation(client):
+    lifecycle = MailboxAllocationLifecycle()
+    mailbox = _mailbox("timeout@example.com")
+    first = lifecycle.allocate(mailbox_account=mailbox, provider="api_mailbox", platform="chatgpt", attempt_id="first")
+    assert lifecycle.release(first.id, outcome=ALLOCATION_CODE_TIMEOUT, reason="验证码超时")
+    detail, = lifecycle.list_resources(resource_id=first.resource_id)
+    assert detail["status"] == RESOURCE_PENDING_REVIEW
+    assert detail["allocation_reason"] == "验证码超时"
+    assert not lifecycle.is_available(provider_name="api_mailbox", resource_identifier="mailbox-key")
+    summary = client.get("/api/mailboxes/resources", params={"summary": True})
+    item = next(row for row in summary.json()["items"] if row["id"] == detail["id"])
+    restore_path = f"/api/mailboxes/addresses/{item['id']}/restore"
+    assert client.post(restore_path, params={"allocation_id": item["allocation_id"]}).status_code == 200
+    second = lifecycle.allocate(mailbox_account=mailbox, provider="api_mailbox", platform="chatgpt", attempt_id="second")
+    assert lifecycle.release(second.id, outcome=ALLOCATION_CODE_TIMEOUT)
+    assert client.post(restore_path, params={"allocation_id": first.id}).status_code == 409
+    assert lifecycle.restore_reviewed(second.resource_id, second.id)
+    assert _resource().status == RESOURCE_AVAILABLE
 
 
 def test_resource_list_uses_one_query_and_keeps_latest_allocation():

@@ -25,6 +25,7 @@ from core.account_graph import (
     recover_lifecycle_status_for_valid_account,
 )
 from core.base_platform import AccountStatus, RegisterConfig
+from core.config_store import config_store
 from core.datetime_utils import format_local_clock, serialize_datetime
 from core.db import AccountModel, AccountStatusModel, TaskEventModel, TaskModel, engine, save_account
 from core.network_retry import is_retryable_network_error
@@ -1650,6 +1651,7 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
 
     count = max(int(payload.get("count", 1) or 1), 1)
     concurrency = _registration_concurrency(payload.get("concurrency", 1), count)
+    review_mailbox_timeout = config_store.get("review_mailbox_on_code_timeout") == "true"
     platform_name = "chatgpt"
     email = payload.get("email") or None
     password = payload.get("password") or None
@@ -1746,6 +1748,7 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
         allocation_id = ""
         allocation_succeeded = False
         failure_reason = ""
+        code_timeout_reason = ""
         existing_account_failure = False
         try:
             logger.log(f"开始注册第 {index + 1}/{count} 个账号")
@@ -1784,6 +1787,10 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                     break
                 except Exception as exc:
                     allocation_id = MailboxAllocationLifecycle.allocation_id_from_platform(platform)
+                    if review_mailbox_timeout:
+                        code_timeout_reason = getattr(platform, "mailbox_code_timeout", "")
+                        if code_timeout_reason:
+                            raise
                     retry_proxy = (
                         platform_proxy_mode == PROXY_MODE_PROXY_SERVICE
                         and proxy_attempt < attempts
@@ -1912,7 +1919,7 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
             existing_account_failure = bool(getattr(exc, "preserve_mailbox", False))
             if logger.is_cancel_requested() or str(exc) == "任务已取消":
                 return "__cancel_requested__"
-            if proxy_lease is not None and is_retryable_network_error(exc):
+            if proxy_lease is not None and not code_timeout_reason and is_retryable_network_error(exc):
                 proxy_lease.report_failure()
             error = str(exc)
             logger.record_error(error)
@@ -1926,6 +1933,7 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
             if allocation_id and not allocation_succeeded:
                 from core.mailbox_lifecycle import (
                     ALLOCATION_CANCELLED,
+                    ALLOCATION_CODE_TIMEOUT,
                     ALLOCATION_FAILED,
                     MailboxAllocationLifecycle,
                 )
@@ -1937,6 +1945,8 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                         allocation_id,
                         reason=failure_reason or "检测到已有账号但登录认证未完成",
                     )
+                elif code_timeout_reason and not cancelled:
+                    lifecycle.release(allocation_id, outcome=ALLOCATION_CODE_TIMEOUT, reason=code_timeout_reason)
                 else:
                     lifecycle.release(
                         allocation_id,

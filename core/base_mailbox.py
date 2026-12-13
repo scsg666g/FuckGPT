@@ -17,6 +17,10 @@ class MailboxAccount:
     extra: dict | None = None
 
 
+class MailboxCodeTimeout(TimeoutError):
+    """The mailbox polling deadline elapsed without a new verification code."""
+
+
 class BaseMailbox(ABC):
     def set_cancel_checker(self, checker):
         self._cancel_check_fn = checker if callable(checker) else (lambda: False)

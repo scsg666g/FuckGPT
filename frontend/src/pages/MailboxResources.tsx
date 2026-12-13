@@ -116,6 +116,7 @@ const statusOptions = [
   { value: "available", label: "台账可用" },
   { value: "outside_api_pool", label: "未加入当前池" },
   { value: "allocated", label: "已分配" },
+  { value: "pending_review", label: "验证码超时 · 待复核" },
   { value: "bound", label: "已绑定" },
   { value: "expired", label: "已过期" },
   { value: "archived", label: "已归档" },
@@ -134,6 +135,8 @@ function statusLabel(status?: string) {
   const normalized = String(status || "").toLowerCase();
   if (normalized === "bound" || normalized === "registered") return "已绑定";
   if (normalized === "allocated") return "已分配";
+  if (normalized === "pending_review") return "验证码超时 · 待复核";
+  if (normalized === "code_timeout") return "验证码超时";
   if (normalized === "available") return "可用";
   if (normalized === "expired") return "已过期";
   if (normalized === "archived") return "已归档";
@@ -277,11 +280,11 @@ function ActionMenu({
             用此邮箱注册
           </button>
           <button
-            onClick={() => run("release")}
-            disabled={resource.status !== "allocated"}
+            onClick={() => run(resource.status === "pending_review" ? "restore" : "release")}
+            disabled={resource.status !== "allocated" && resource.status !== "pending_review"}
             className="w-full px-3 py-2 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
           >
-            释放邮箱
+            {resource.status === "pending_review" ? "恢复可用" : "释放邮箱"}
           </button>
           <div className="my-1 border-t border-[var(--border)]/70" />
           <button onClick={() => run("delete")} className="w-full px-3 py-2 text-left text-xs text-[#f0b0b0] transition-colors hover:bg-[rgba(239,68,68,0.08)] hover:text-[#ffd5d5]">
@@ -919,6 +922,12 @@ export default function MailboxResources() {
       if (action === "messages") await fetchMessages(resource);
       if (action === "register") await registerWithMailbox(resource);
       if (action === "release") await releaseAddress(resource);
+      if (action === "restore" && resource.allocation_id) {
+        const query = new URLSearchParams({ allocation_id: resource.allocation_id });
+        await apiFetch(`/mailboxes/addresses/${resource.mailbox_address_id}/restore?${query}`, { method: "POST" });
+        await load();
+        setNotice(`已恢复邮箱 ${resource.address}`);
+      }
       if (action === "delete") await deleteMailbox(resource);
     } catch (exc: any) {
       setError(exc?.message || "操作失败");

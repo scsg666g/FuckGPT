@@ -24,7 +24,7 @@ from urllib.parse import urljoin
 import requests
 
 from core.api_mailbox import ApiMailboxPool, DEFAULT_CODE_PATTERN
-from core.base_mailbox import BaseMailbox, MailboxAccount, _extract_verification_link
+from core.base_mailbox import BaseMailbox, MailboxAccount, MailboxCodeTimeout, _extract_verification_link
 
 
 DEFAULT_BASE_URL = "https://hotmail007.com/api"
@@ -670,7 +670,7 @@ class Hotmail007Mailbox(BaseMailbox):
                 time.sleep(min(1.0, remaining))
         self._log(f"Hotmail007 等待验证码超时：{account.email}，最后错误：{last_error or 'none'}")
         suffix = f"，最后错误: {last_error}" if last_error else ""
-        raise TimeoutError(f"等待 Hotmail007 验证码超时 ({timeout}s){suffix}")
+        raise MailboxCodeTimeout(f"等待 Hotmail007 验证码超时 ({timeout}s){suffix}")
 
     def wait_for_link(
         self,

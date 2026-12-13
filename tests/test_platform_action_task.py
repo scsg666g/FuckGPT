@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 
+import pytest
 import requests
 
 from application import tasks as tasks_module
@@ -777,10 +778,17 @@ def test_register_task_uses_fixed_mailbox_address(monkeypatch):
     assert "linked" not in captured
 
 
-def test_register_task_failure_releases_canonical_mailbox_allocation(monkeypatch):
+@pytest.mark.parametrize(("enabled", "timeout_reason", "outcome"), [
+    (False, "等待验证码超时", "failed"),
+    (True, "", "failed"),
+    (True, "等待验证码超时", "code_timeout"),
+])
+def test_register_task_failure_releases_canonical_mailbox_allocation(monkeypatch, enabled, timeout_reason, outcome):
     captured = {}
+    tasks_module.config_store.set("review_mailbox_on_code_timeout", str(enabled).lower())
 
     class FakePlatform:
+        mailbox_code_timeout = timeout_reason
         _last_identity = type(
             "Identity",
             (),
@@ -822,8 +830,8 @@ def test_register_task_failure_releases_canonical_mailbox_allocation(monkeypatch
 
     assert captured == {
         "allocation_id": "mba_failure",
-        "outcome": "failed",
-        "reason": "registration failed",
+        "outcome": outcome,
+        "reason": timeout_reason if outcome == "code_timeout" else "registration failed",
     }
 
 

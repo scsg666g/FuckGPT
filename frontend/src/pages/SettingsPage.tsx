@@ -209,6 +209,15 @@ function GeneralTab({
               ))}
             </select>
           </SettingRow>
+          <SettingRow label={t("settings.reviewMailboxTimeout")}>
+            <label className="flex items-center gap-2 text-sm text-[var(--text-secondary)]">
+              <input type="checkbox" className="checkbox-accent h-4 w-4"
+                aria-label={t("settings.reviewMailboxTimeout")}
+                checked={form.review_mailbox_on_code_timeout === "true"}
+                onChange={(e) => setForm((f) => ({ ...f, review_mailbox_on_code_timeout: String(e.target.checked) }))} />
+              {t("settings.reviewMailboxTimeoutHint")}
+            </label>
+          </SettingRow>
         </div>
       </SettingGroup>
 
