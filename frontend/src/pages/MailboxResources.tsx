@@ -727,6 +727,7 @@ export default function MailboxResources() {
   const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedIds.has(id));
   const selectedCount = selectedIds.size;
   const selectedRegistrableCount = selectedResources.filter((item) => item.status === "available" && !item.chatgpt_account_id).length;
+  const selectedRestorableCount = selectedResources.filter((item) => item.status === "pending_review" && item.mailbox_address_id && item.allocation_id).length;
 
   useEffect(() => {
     setSelectedIds((current) => {
@@ -898,6 +899,26 @@ export default function MailboxResources() {
         await Promise.all(candidates.map((item) => apiFetch(`/mailboxes/addresses/${item.mailbox_address_id}/release`, { method: "POST" })));
         setNotice(`已释放 ${candidates.length} 个邮箱`);
       }
+      if (action === "restore") {
+        const candidates = items.filter((item) => item.status === "pending_review" && item.mailbox_address_id && item.allocation_id);
+        if (candidates.length === 0) throw new Error("选中项里没有待复核邮箱");
+        const restoredIds = new Set<string>();
+        const failures: string[] = [];
+        for (const item of candidates) {
+          try {
+            const query = new URLSearchParams({ allocation_id: item.allocation_id! });
+            await apiFetch(`/mailboxes/addresses/${item.mailbox_address_id}/restore?${query}`, { method: "POST" });
+            restoredIds.add(item.id);
+          } catch (exc: unknown) {
+            failures.push(exc instanceof Error ? exc.message : "恢复失败");
+          }
+        }
+        setSelectedIds((current) => new Set([...current].filter((id) => !restoredIds.has(id))));
+        await load();
+        setNotice(`已恢复 ${restoredIds.size} 个邮箱，失败 ${failures.length} 个`);
+        if (failures.length) setError(`恢复失败的邮箱保留选中状态。${failures[0]}`);
+        return;
+      }
       if (action === "delete") {
         const accountIds = Array.from(new Set(items.map((item) => item.mailbox_account_id).filter(Boolean)));
         if (accountIds.length === 0) throw new Error("选中项里没有可归档资源");
@@ -1034,6 +1055,10 @@ export default function MailboxResources() {
             <Button variant="ghost" size="sm" onClick={() => setSelectedIds(new Set())} disabled={Boolean(bulkAction)} className="h-7 px-2.5 text-xs">
               取消选择
             </Button>
+            <Button variant="outline" size="sm" onClick={() => runBulkAction("restore")} disabled={Boolean(bulkAction) || selectedRestorableCount === 0} className="h-7 px-2.5 text-xs">
+              <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
+              {bulkAction === "restore" ? "恢复中…" : `全部恢复可用(${selectedRestorableCount})`}
+            </Button>
           </div>
         ) : null}
       </Card>
@@ -1063,7 +1088,15 @@ export default function MailboxResources() {
                     className="checkbox-accent rounded-[3px] border-[var(--border)] bg-transparent text-[var(--text-primary)] focus:ring-[var(--text-primary)] focus:ring-offset-0"
                   />
                 </th>
-                <th className="px-3 py-2 text-left">邮箱号</th>
+                <th className="px-3 py-2 text-left">
+                  <div className="flex items-center gap-2">
+                    邮箱号
+                    <Button type="button" variant="outline" size="sm" className="h-6 px-2 text-xs"
+                      disabled={visibleIds.length === 0} onClick={toggleVisible}>
+                      {allVisibleSelected ? "取消全选" : "全选筛选结果"}
+                    </Button>
+                  </div>
+                </th>
                 <th className="px-3 py-2 text-left">状态</th>
                 <th className="px-3 py-2 text-left">Provider</th>
                 <th className="px-3 py-2 text-left">ChatGPT 账号</th>
