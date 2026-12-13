@@ -1656,6 +1656,7 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
     email = payload.get("email") or None
     password = payload.get("password") or None
     extra = dict(payload.get("extra") or {})
+    extra["registration_mail_code_timeout_seconds"] = config_store.get("registration_mail_code_timeout_seconds")
     extra["_log_fn"] = logger.log
     task_id = str(getattr(logger, "task_id", "") or "")
     task_platform_proxy, platform_proxy_mode = _registration_platform_proxy(payload, proxy_pool.get_next)

@@ -8,6 +8,7 @@ from core.base_platform import BasePlatform, Account, AccountStatus, RegisterCon
 from core.base_mailbox import BaseMailbox
 from core.network_retry import is_retryable_network_error
 from core.registration import BrowserRegistrationAdapter, OtpSpec, ProtocolMailboxAdapter, RegistrationResult
+from core.registration.helpers import resolve_timeout
 from core.registry import register
 from core.proxy_pool import proxy_pool
 
@@ -724,7 +725,10 @@ class ChatGPTPlatform(BasePlatform):
                 password=ctx.password or "",
                 password_provided=ctx.password_provided,
             ),
-            otp_spec=OtpSpec(wait_message="等待验证码...", timeout=600),
+            otp_spec=OtpSpec(
+                wait_message="等待验证码...",
+                timeout=resolve_timeout(self.config.extra or {}, ("registration_mail_code_timeout_seconds",), 600),
+            ),
         )
 
     def build_protocol_mailbox_adapter(self):
@@ -757,7 +761,7 @@ class ChatGPTPlatform(BasePlatform):
                 # discarded.
                 keyword="",
                 wait_message="等待 Outlook 验证码...",
-                timeout=180,
+                timeout=resolve_timeout(self.config.extra or {}, ("registration_mail_code_timeout_seconds",), 180),
             ),
         )
 

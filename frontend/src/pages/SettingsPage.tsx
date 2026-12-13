@@ -124,6 +124,9 @@ function GeneralTab({
     useState<ConfigOptionsResponse | null>(null);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+  const mailCodeWait = form.registration_mail_code_timeout_seconds ?? "";
+  const validMailCodeWait = mailCodeWait === "" ||
+    (/^\d+$/.test(mailCodeWait) && Number(mailCodeWait) > 0 && Number(mailCodeWait) <= 2147483647);
 
   useEffect(() => {
     Promise.all([
@@ -218,6 +221,21 @@ function GeneralTab({
               {t("settings.reviewMailboxTimeoutHint")}
             </label>
           </SettingRow>
+          <SettingRow label={t("settings.mailCodeWait")}>
+            <input className="control-surface w-full" inputMode="numeric"
+              aria-label={t("settings.mailCodeWait")} aria-invalid={!validMailCodeWait}
+              aria-describedby={validMailCodeWait ? undefined : "mail-code-wait-error"}
+              placeholder={t("settings.mailCodeWaitDefault")} value={mailCodeWait}
+              onChange={(event) => {
+                const value = event.target.value;
+                setForm((previous) => ({ ...previous, registration_mail_code_timeout_seconds: value }));
+              }} />
+            {!validMailCodeWait && (
+              <p id="mail-code-wait-error" role="alert" className="mt-1 text-xs text-red-500">
+                {t("settings.mailCodeWaitInvalid")}
+              </p>
+            )}
+          </SettingRow>
         </div>
       </SettingGroup>
 
@@ -269,7 +287,7 @@ function GeneralTab({
         <p className="text-xs leading-5 text-[var(--text-muted)]">{t("settings.accountValidity.invalidRule")}</p>
       </SettingGroup>
 
-      <Button onClick={save} disabled={saving} className="w-full">
+      <Button onClick={save} disabled={saving || !validMailCodeWait} className="w-full">
         <Save className="mr-2 h-4 w-4" />
         {saved
           ? `${t("common.saved")} ✓`

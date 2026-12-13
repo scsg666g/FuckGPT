@@ -10,6 +10,7 @@ class ConfigRepository:
         "default_executor",
         "default_identity_provider",
         "review_mailbox_on_code_timeout",
+        "registration_mail_code_timeout_seconds",
         "cpa_api_url", "cpa_api_key",
         "team_manager_url", "team_manager_key",
     } | set(ACCOUNT_CHECK_SETTING_KEYS)

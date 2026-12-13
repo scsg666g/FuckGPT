@@ -8,6 +8,22 @@ from core.registration.helpers import build_otp_callback
 from core.registration.models import RegistrationContext
 
 
+def test_mail_code_wait_setting_round_trip_and_mode_defaults(client):
+    from core.base_platform import RegisterConfig
+    from platforms.chatgpt.plugin import ChatGPTPlatform
+
+    key = "registration_mail_code_timeout_seconds"
+    for raw, browser_seconds, protocol_seconds in [("45", 45, 45), ("", 600, 180)]:
+        assert client.put("/api/config", json={"data": {key: raw}}).status_code == 200
+        config = client.get("/api/config").json()
+        assert config[key] == raw
+        platform = ChatGPTPlatform(config=RegisterConfig(extra={key: config[key]}))
+        assert platform.build_browser_registration_adapter().otp_spec.timeout == browser_seconds
+        assert platform.build_protocol_mailbox_adapter().otp_spec.timeout == protocol_seconds
+    for invalid in ["0", "-1", "1.5", "2147483648"]:
+        assert client.put("/api/config", json={"data": {key: invalid}}).status_code == 422
+
+
 def test_otp_callback_refreshes_mail_baseline_before_resend():
     class Mailbox:
         def __init__(self):
