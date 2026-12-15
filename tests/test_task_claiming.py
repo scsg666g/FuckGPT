@@ -1,5 +1,9 @@
 import threading
 
+import pytest
+from sqlalchemy.exc import OperationalError
+
+from services import task_runtime as runtime_module
 from application import tasks as tasks_module
 from application.tasks import (
     TASK_STATUS_CANCELLED,
@@ -51,6 +55,59 @@ def test_claim_allows_different_task_types_on_same_platform():
     assert next_claimed["id"] == account_check["id"]
     assert next_claimed["id"] != blocked_register["id"]
     assert next_claimed["scope"] == "chatgpt:account_check_all"
+
+
+@pytest.mark.parametrize("failure_stage", ["claim", "accounting"])
+def test_dispatcher_survives_repeated_errors_and_runs_queued_task(monkeypatch, caplog, failure_stage):
+    runtime = TaskRuntime(poll_interval=0.01)
+    original = (
+        runtime_module.claim_next_runnable_task
+        if failure_stage == "claim"
+        else runtime._accounting_snapshot
+    )
+    attempts = 0
+    executed = []
+    finished = threading.Event()
+
+    def fail_then_recover(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise OperationalError("SELECT tasks", {}, RuntimeError("database is locked"))
+        return original(*args, **kwargs)
+
+    def execute(task_id):
+        executed.append(task_id)
+        task_logger = TaskLogger(task_id)
+        task_logger.mark_running()
+        task_logger.finish("succeeded")
+        finished.set()
+
+    if failure_stage == "claim":
+        monkeypatch.setattr(runtime_module, "claim_next_runnable_task", fail_then_recover)
+    else:
+        monkeypatch.setattr(runtime, "_accounting_snapshot", fail_then_recover)
+    monkeypatch.setattr(runtime_module, "execute_task", execute)
+    runtime.start()
+    try:
+        task = create_task(
+            task_type=TASK_TYPE_ACCOUNT_PUSH,
+            platform="chatgpt",
+            payload={"account_ids": [1], "target_key": "cpa"},
+            progress_total=1,
+        )
+        assert finished.wait(timeout=8)
+        assert runtime._dispatcher.is_alive()
+        assert executed == [task["id"]]
+        assert get_task(task["id"])["status"] == "succeeded"
+        errors = [record for record in caplog.records if record.name == runtime_module.__name__]
+        assert len(errors) == 2
+        assert all(record.exc_info for record in errors)
+    finally:
+        runtime.stop()
+        runtime._dispatcher.join(timeout=3)
+        for state in list(runtime._workers.values()):
+            state.thread.join(timeout=3)
 
 
 def test_claim_allows_workflow_children_of_same_task_type():

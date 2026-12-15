@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import logging
 import os
 import threading
 import time
@@ -11,6 +12,9 @@ from application.tasks import (
     execute_task,
     mark_incomplete_tasks_interrupted,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -94,41 +98,46 @@ class TaskRuntime:
 
     def _loop(self) -> None:
         while self._running:
-            self._reap_workers()
-            running_type_counts, running_scope_counts, busy_account_keys = self._accounting_snapshot()
-            while self._running:
-                task_info = claim_next_runnable_task(
-                    running_type_counts=running_type_counts,
-                    running_scope_counts=running_scope_counts,
-                    busy_account_keys=busy_account_keys,
-                    max_parallel_per_type=self.max_parallel_per_type,
-                    max_parallel_per_scope=self.max_parallel_per_scope,
-                )
-                if not task_info:
-                    break
-                task_id = task_info["id"]
-                worker = threading.Thread(
-                    target=self._run_task,
-                    args=(task_id,),
-                    daemon=True,
-                    name=f"task-worker-{task_id}",
-                )
-                with self._lock:
-                    self._workers[task_id] = TaskWorkerState(
-                        thread=worker,
-                        platform=str(task_info.get("platform", "") or ""),
-                        task_type=str(task_info.get("type", "") or ""),
-                        scope=str(task_info.get("scope", "") or ""),
-                        account_keys=set(task_info.get("account_keys") or []),
+            retry_delay = self.poll_interval
+            try:
+                self._reap_workers()
+                running_type_counts, running_scope_counts, busy_account_keys = self._accounting_snapshot()
+                while self._running:
+                    task_info = claim_next_runnable_task(
+                        running_type_counts=running_type_counts,
+                        running_scope_counts=running_scope_counts,
+                        busy_account_keys=busy_account_keys,
+                        max_parallel_per_type=self.max_parallel_per_type,
+                        max_parallel_per_scope=self.max_parallel_per_scope,
                     )
-                    task_type = str(task_info.get("type", "") or "")
-                    running_type_counts[task_type] = running_type_counts.get(task_type, 0) + 1
-                    if task_info.get("scope"):
-                        scope = str(task_info["scope"])
-                        running_scope_counts[scope] = running_scope_counts.get(scope, 0) + 1
-                    busy_account_keys.update(set(task_info.get("account_keys") or []))
-                worker.start()
-            time.sleep(self.poll_interval)
+                    if not task_info:
+                        break
+                    task_id = task_info["id"]
+                    worker = threading.Thread(
+                        target=self._run_task,
+                        args=(task_id,),
+                        daemon=True,
+                        name=f"task-worker-{task_id}",
+                    )
+                    with self._lock:
+                        self._workers[task_id] = TaskWorkerState(
+                            thread=worker,
+                            platform=str(task_info.get("platform", "") or ""),
+                            task_type=str(task_info.get("type", "") or ""),
+                            scope=str(task_info.get("scope", "") or ""),
+                            account_keys=set(task_info.get("account_keys") or []),
+                        )
+                        task_type = str(task_info.get("type", "") or "")
+                        running_type_counts[task_type] = running_type_counts.get(task_type, 0) + 1
+                        if task_info.get("scope"):
+                            scope = str(task_info["scope"])
+                            running_scope_counts[scope] = running_scope_counts.get(scope, 0) + 1
+                        busy_account_keys.update(set(task_info.get("account_keys") or []))
+                    worker.start()
+            except Exception:
+                retry_delay = max(1.0, self.poll_interval)
+                logger.exception("任务调度异常，将在 %.1f 秒后重试", retry_delay)
+            time.sleep(retry_delay)
         self._reap_workers()
 
     def _accounting_snapshot(self) -> tuple[dict[str, int], dict[str, int], set[str]]:
