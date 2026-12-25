@@ -98,6 +98,41 @@ def test_independent_limits_and_request_interval(platform, monkeypatch):
     assert "test-only" not in client.get("auto").text
 
 
+@pytest.mark.parametrize("first,delayed", [("mother", "child"), ("child", "mother")])
+def test_completed_type_is_skipped_until_other_type_restocks(platform, monkeypatch, first, delayed):
+    client, run, balance, stock, orders, _ = platform
+    balance["balance_cents"] = balance["available_points_cents"] = 108256
+    balance["held_points_cents"] = 0
+    stock.update({first: 6, delayed: 0})
+    body = plan(1, 1)
+    body["interval"] = 2
+    body[first]["batch"] = 1
+    body[delayed].update(batch=1, limit=100)
+    checks = []
+    first_logs = []
+
+    def next_check(seconds):
+        state = run.snapshot()
+        checks.append((seconds, state["status"], state["counts"], state["stock_checks"], state["out_of_stock"]))
+        if len(checks) == 1:
+            first_logs.extend(log["message"] for log in state["logs"])
+        if len(checks) == 4:
+            stock[delayed] = 110
+        if len(checks) > 104:
+            run.stop()
+        return False
+
+    monkeypatch.setattr(run.stop_requested, "wait", next_check)
+    assert client.post("auto/start", json=body).status_code == 200
+    result = settled(run)
+    assert checks[:4] == [(2, "running", {first: 1, delayed: 0}, n, [delayed]) for n in range(1, 5)]
+    assert any(f"继续检查{auto.LABELS[delayed]}库存" in message for message in first_logs)
+    assert result["status"] == "completed"
+    assert result["stock_checks"] == 104 and result["last_checked_at"] and not result["out_of_stock"]
+    assert result["counts"] == {first: 1, delayed: 100}
+    assert [(kind, count) for kind, count, _ in orders] == [(first, 1)] + [(delayed, 1)] * 100
+
+
 def test_low_balance_and_stock(platform):
     client, run, balance, stock, orders, _ = platform
     balance["available_points_cents"] = 405
@@ -125,7 +160,8 @@ def test_wait_for_stock_stop_and_conflict(platform, monkeypatch):
     assert waiting.wait(2)
     assert client.post("auto/start", json=plan()).status_code == 409
     client.post("auto/stop")
-    assert settled(run)["status"] == "stopped"
+    result = settled(run)
+    assert result["status"] == "stopped" and "收到停止请求" in result["logs"][0]["message"]
     assert not orders
 
 

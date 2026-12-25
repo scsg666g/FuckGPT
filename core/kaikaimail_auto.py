@@ -43,6 +43,10 @@ class AutoRun:
         self.status = "idle"
         self.plan = None
         self.counts = dict.fromkeys(LABELS, 0)
+        self.stock_checks = 0
+        self.last_checked_at = None
+        self.out_of_stock = []
+        self.stop_reason = ""
         self.charged = 0
         self.logs = deque(maxlen=200)
         self.run_id = ""
@@ -52,6 +56,8 @@ class AutoRun:
             return {
                 "id": self.run_id, "status": self.status, "plan": self.plan,
                 "counts": self.counts.copy(), "charged_cents": self.charged, "logs": list(self.logs),
+                "stock_checks": self.stock_checks, "last_checked_at": self.last_checked_at,
+                "out_of_stock": self.out_of_stock.copy(),
             }
 
     def _log(self, message, level="info", export_id=None):
@@ -78,6 +84,10 @@ class AutoRun:
             self.run_id = uuid4().hex
             self.plan = plan
             self.counts = dict.fromkeys(LABELS, 0)
+            self.stock_checks = 0
+            self.last_checked_at = None
+            self.out_of_stock = []
+            self.stop_reason = ""
             self.charged = 0
             self.stop_requested.clear()
             self.status = "running"
@@ -88,9 +98,10 @@ class AutoRun:
                 self.status = "error"
                 raise KaikaiMailError("启动自动获取失败", 503) from exc
 
-    def stop(self):
+    def stop(self, *, shutdown=False):
         with self.lock:
             if self.status in {"running", "waiting"}:
+                self.stop_reason = "服务关闭" if shutdown else "收到停止请求"
                 self.status = "stopping"
                 self.stop_requested.set()
 
@@ -98,7 +109,7 @@ class AutoRun:
         self._log(f"开始新一轮，每 {self.plan.interval} 秒检查库存，子号上限 {self.plan.child.limit}，母号上限 {self.plan.mother.limit}")
         try:
             status = self._cycle(config, pool, read_config)
-            self._log("已达到本轮上限" if status == "completed" else "已停止自动获取")
+            self._log("所有已启用类型均已达到本轮上限" if status == "completed" else f"{self.stop_reason}，已停止自动获取")
         except KaikaiMailError as exc:
             status = "error"
             self._log(f"{exc}，本轮已停止", "error")
@@ -109,7 +120,8 @@ class AutoRun:
             self.status = status
 
     def _cycle(self, config, pool, read_config):
-        empty = set()
+        # A stockout never removes a type. Only its own settled count can finish it.
+        pending = {k: getattr(self.plan, k) for k in LABELS if getattr(self.plan, k).limit}
         recovery_delay = max(30, self.plan.interval, connection_options(config)[3])
         waiting = False
         while not self.stop_requested.is_set():
@@ -134,35 +146,46 @@ class AutoRun:
                     self.status = "running"
                 self._log(f"连接已恢复，重新核对余额和库存用时 {monotonic() - started:.1f} 秒", "success")
                 waiting = False
+            with self.lock:
+                if self.stop_requested.is_set():
+                    return "stopped"
+                self.stock_checks += 1
+                self.last_checked_at = datetime.now(timezone.utc).isoformat()
+                previously_empty = self.out_of_stock
+                self.out_of_stock = [k for k in pending if data[k] == 0]
             available = data["available_points_cents"]
-            for kind, label in LABELS.items():
-                rule = getattr(self.plan, kind)
+            for kind, rule in list(pending.items()):
+                if self.stop_requested.is_set():
+                    return "stopped"
+                label = LABELS[kind]
                 remaining = rule.limit - self.counts[kind]
-                if not remaining or self.stop_requested.is_set():
-                    continue
                 if data[f"{kind}_cost_cents"] != rule.cost_cents:
                     raise KaikaiMailError(f"{label}单价变化，请刷新后确认")
                 if available < rule.cost_cents:
                     continue
                 quantity = min(rule.batch, remaining, data[kind], available // rule.cost_cents)
                 if not quantity:
-                    if kind not in empty:
-                        self._log(f"{label}暂无库存，等待下次检查")
-                        empty.add(kind)
+                    if kind not in previously_empty:
+                        self._log(f"{label}暂无库存，按 {self.plan.interval} 秒间隔继续检查")
                     continue
-                empty.discard(kind)
+                if kind in previously_empty:
+                    self._log(f"{label}已补货，继续获取，剩余 {remaining} 个")
                 if read_config() != config:
                     raise KaikaiMailError("邮箱服务配置已更改，请重新确认")
                 if self.stop_requested.is_set():
                     return "stopped"
                 available -= self._order(config, pool, kind, quantity)
+                if self.counts[kind] >= rule.limit:
+                    del pending[kind]
+                    if pending and not self.stop_requested.is_set():
+                        others = "、".join(LABELS[k] for k in pending)
+                        self._log(f"{label}已达上限 {rule.limit} 个，继续检查{others}库存", "success")
 
             if self.stop_requested.is_set():
                 return "stopped"
-            pending = [getattr(self.plan, k) for k in LABELS if self.counts[k] < getattr(self.plan, k).limit]
             if not pending:
                 return "completed"
-            if available < min(rule.cost_cents for rule in pending):
+            if available < min(rule.cost_cents for rule in pending.values()):
                 raise KaikaiMailError("剩余可用积分不足")
             self.stop_requested.wait(self.plan.interval)
         return "stopped"

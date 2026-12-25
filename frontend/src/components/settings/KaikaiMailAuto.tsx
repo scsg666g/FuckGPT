@@ -21,6 +21,9 @@ type Run = {
   status: keyof typeof statuses
   plan: Plan | null
   counts: Record<Kind, number>
+  stock_checks: number
+  last_checked_at: string | null
+  out_of_stock: Kind[]
   charged_cents: number
   logs: { time: string; level: string; message: string; export_id?: string }[]
 }
@@ -142,7 +145,11 @@ function RunLogs({ run, expanded, toggle }: { run: Run | null; expanded: boolean
     <section className="flex min-h-40 flex-1 flex-col gap-2">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <h3 className="flex items-center gap-2 font-semibold"><Activity size={16} />运行日志</h3>
-        <span className="text-xs text-[var(--text-muted)]">最近 200 条 · 最新在前</span>
+        <span className="text-xs tabular-nums text-[var(--text-muted)]">
+          {run?.last_checked_at && active(run)
+            ? `后台已检查库存 ${run.stock_checks} 次 · 最近检查 ${new Date(run.last_checked_at).toLocaleTimeString('zh-CN', { hour12: false })}`
+            : '最近 200 条 · 最新在前'}
+        </span>
         <span className="ml-auto text-xs tabular-nums">本轮已用 {points(run?.charged_cents ?? 0)} 积分</span>
         <button type="button" className="table-action-btn gap-1.5" aria-expanded={expanded} onClick={toggle}>
           {expanded ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
@@ -247,11 +254,20 @@ function AutoPanel({ poolFile, run, busy, error, submit }: {
               const enabled = current ? current[key].limit > 0 : item.enabled
               const count = run?.counts[key] ?? 0
               const limit = run?.plan?.[key].limit ?? 0
+              const reached = limit > 0 && count >= limit
+              const awaitingStock = run?.status === 'running' && run.out_of_stock?.includes(key)
               return (
                 <div key={key} className="rounded-xl border border-[var(--border)] p-4">
-                  <div className="mb-3 flex items-center gap-2">
+                  <div className="mb-3 flex flex-wrap items-center gap-2">
                     <Toggle label={`自动获取${label}`} checked={enabled} disabled={locked} onChange={enabled => update({ [key]: { ...item, enabled } })} />
                     <span className="font-medium">{label}</span>
+                    {running && enabled && (reached || awaitingStock) && (
+                      <span className={`rounded-md px-2 py-0.5 text-xs ${reached
+                        ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                        : 'bg-[var(--accent-soft)] text-[var(--text-accent)]'}`}>
+                        {reached ? '已达上限' : '等待补货'}
+                      </span>
+                    )}
                     <span className="ml-auto text-xs tabular-nums text-[var(--text-muted)]">
                       {running || !run?.plan ? '本轮已获取' : '上轮已获取'} {count}{limit ? ` / ${limit}` : ''} 个
                     </span>
@@ -274,7 +290,7 @@ function AutoPanel({ poolFile, run, busy, error, submit }: {
             })}
           </div>
           <Dialog.Description className="text-xs leading-relaxed text-[var(--text-muted)]">
-            每轮先子号后母号，缺货时等待，达到上限自动停止。{poolFile ? '获取后自动写入已配置的邮箱池。' : '未配置邮箱池，请在 2 天内从日志或平台提取记录下载文件。'}
+            子号和母号分别计数，达上限后只停该类型。缺货时持续检查，补货后自动继续。{poolFile ? '获取后自动写入已配置的邮箱池。' : '未配置邮箱池，请在 2 天内从日志或平台提取记录下载文件。'}
           </Dialog.Description>
         </section>
         <RunLogs run={run} expanded={expanded} toggle={() => setExpanded(value => !value)} />
