@@ -5,6 +5,9 @@ import type { TranslationKey } from '@/lib/i18n'
 import type { ProviderOption, ProviderSetting } from '@/lib/config-options'
 import { Button } from '@/components/ui/button'
 import KaikaiMailExport from './KaikaiMailExport'
+import KaikaiMailAuto from './KaikaiMailAuto'
+import { errorMessage } from './kaikaiMail'
+import { Toggle } from '@/components/ui/Toggle'
 import { Badge } from '@/components/ui/badge'
 import { Save, Eye, EyeOff, X, Pencil, Plus, Trash2, FlaskConical, Search, RefreshCw } from 'lucide-react'
 import { invalidateConfigOptionsCache } from '@/lib/app-data'
@@ -15,27 +18,6 @@ const CATEGORY_GROUPS = [
   { key: 'thirdparty', labelKey: 'providers.category.thirdparty', descKey: 'providers.category.thirdpartyDesc' },
   { key: 'custom', labelKey: 'providers.category.custom', descKey: 'providers.category.customDesc' },
 ] satisfies Array<{ key: string; labelKey: TranslationKey; descKey: TranslationKey }>
-
-/* ------------------------------------------------------------------ */
-/*  Toggle                                                             */
-/* ------------------------------------------------------------------ */
-export function Toggle({ checked, onChange, disabled, label }: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean; label?: string }) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      disabled={disabled}
-      onClick={() => onChange(!checked)}
-      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
-        disabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'
-      } ${checked ? 'bg-[var(--accent)]' : 'bg-[var(--chip-bg)] border border-[var(--border)]'}`}
-    >
-      <span className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform ${checked ? 'translate-x-[18px]' : 'translate-x-[3px]'}`} />
-    </button>
-  )
-}
 
 /* ------------------------------------------------------------------ */
 /*  Searchable Select                                                  */
@@ -267,8 +249,10 @@ function EditModal({
       if (field.type !== 'number') continue
       const raw = (form[field.key] || '').trim()
       const value = Number(raw)
-      if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value < (field.min ?? 0)) {
-        setTestResult({ ok: false, error: `请为「${field.label}」填写有效的非负整数` })
+      const min = field.min ?? 0
+      if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value < min || (field.max != null && value > field.max)) {
+        const range = field.max == null ? `不小于 ${min}` : `${min} 到 ${field.max} 之间`
+        setTestResult({ ok: false, error: `请为「${field.label}」填写${range}的整数` })
         return
       }
     }
@@ -299,7 +283,7 @@ function EditModal({
       invalidateConfigOptionsCache()
       setSaved(true)
       setTimeout(() => { onSaved(); onClose() }, 500)
-    } catch (e) { console.error(e) } finally { setSaving(false) }
+    } catch (e) { setTestResult({ ok: false, error: errorMessage(e) }) } finally { setSaving(false) }
   }
 
   const handleTest = async () => {
@@ -325,7 +309,7 @@ function EditModal({
 
   return (
     <div className="dialog-backdrop" onClick={onClose}>
-      <div className="dialog-panel dialog-panel-sm flex flex-col" onClick={e => e.stopPropagation()}>
+      <div className={`dialog-panel ${provider.value === 'kaikaimai' ? 'dialog-panel-md' : 'dialog-panel-sm'} flex flex-col`} onClick={e => e.stopPropagation()}>
         <div className="flex items-center justify-between border-b border-[var(--border)] px-5 py-4">
           <div>
             <h2 className="text-base font-semibold text-[var(--text-primary)]">{provider.label}</h2>
@@ -337,10 +321,11 @@ function EditModal({
           {fields.length === 0 ? (
             <p className="text-sm text-[var(--text-muted)]">{t('providers.noConfig')}</p>
           ) : fields.map(field => {
+            if (field.key === 'kaikaimai_proxy_url' && form.kaikaimai_proxy_mode !== 'custom') return null
             const sk = `${provider.value}:${field.key}`
             return (
               <div key={field.key}>
-                <label htmlFor={field.type === 'number' ? sk : undefined} className="mb-1.5 block text-sm font-medium text-[var(--text-secondary)]">{field.label}</label>
+                <label htmlFor={sk} className="mb-1.5 block text-sm font-medium text-[var(--text-secondary)]">{field.label}</label>
                 {field.hint && <p className="mb-1.5 text-xs text-[var(--text-muted)]">{field.hint}</p>}
                 <div className="relative">
                   {field.type === 'toggle' ? (
@@ -378,11 +363,11 @@ function EditModal({
                       )}
                     </div>
                   ) : field.type === 'select' && field.options?.length ? (
-                    <select value={form[field.key] || ''} onChange={e => setForm(f => ({ ...f, [field.key]: e.target.value }))} className="control-surface appearance-none">
+                    <select id={sk} value={form[field.key] || ''} onChange={e => setForm(f => ({ ...f, [field.key]: e.target.value }))} className="control-surface">
                       {field.options.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
                     </select>
                   ) : field.type === 'number' ? (
-                    <input id={sk} type="number" min={field.min} step={1}
+                    <input id={sk} type="number" min={field.min} max={field.max} step={1}
                       value={form[field.key] || ''} onChange={e => setForm(f => ({ ...f, [field.key]: e.target.value }))}
                       placeholder={field.placeholder || ''} className="control-surface" />
                   ) : field.type === 'textarea' ? (
@@ -397,7 +382,7 @@ function EditModal({
                     />
                   ) : (
                     <>
-                      <input type={field.secret && !showSecret[sk] ? 'password' : 'text'} value={form[field.key] || ''}
+                      <input id={sk} type={field.secret && !showSecret[sk] ? 'password' : 'text'} value={form[field.key] || ''}
                         onChange={e => setForm(f => ({ ...f, [field.key]: e.target.value }))}
                         placeholder={field.placeholder || ''} className="control-surface pr-9" autoComplete="new-password"
                         data-1p-ignore data-lpignore="true" />
@@ -567,6 +552,10 @@ export default function ProviderCards({ providerType, catalog, settings, onReloa
     const isEnabled = Boolean(setting?.enabled)
     const isDefault = isEnabled && Boolean(setting?.is_default)
     const canEdit = (provider.fields || []).length > 0
+    const kaikaiProps = {
+      configured: Boolean(setting?.auth.kaikaimai_api_key?.trim()),
+      poolFile: setting?.config?.kaikaimai_pool_file?.trim() || '',
+    }
 
     return (
       <div key={key}>
@@ -586,10 +575,10 @@ export default function ProviderCards({ providerType, catalog, settings, onReloa
           {/* Right: actions */}
           <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5 sm:shrink-0 sm:gap-2">
             {providerType === 'mailbox' && provider.provider_type === 'mailbox_connection' && key === 'kaikaimai' && (
-              <KaikaiMailExport
-                configured={Boolean(setting?.auth.kaikaimai_api_key?.trim())}
-                poolFile={setting?.config?.kaikaimai_pool_file?.trim() || ''}
-              />
+              <>
+                <KaikaiMailExport {...kaikaiProps} />
+                <KaikaiMailAuto {...kaikaiProps} />
+              </>
             )}
             {canEdit && (
               <button onClick={() => setEditTarget({ provider, setting: setting || null })} className="table-action-btn">

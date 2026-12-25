@@ -122,13 +122,15 @@ def test_provider(body: ProviderTestRequest):
 
 def _test_kaikaimai(config: dict) -> dict:
     try:
-        balance = read_kaikaimail_json(request_kaikaimail(config, "GET", "/balance"), "balance")
+        response = request_kaikaimail(config, "GET", "/balance")
+        balance = read_kaikaimail_json(response, "balance")
     except KaikaiMailError as exc:
         return {"ok": False, "error": str(exc)}
     points = balance.get("available_points")
     if type(points) not in {int, float}:
         return {"ok": False, "error": "KaikaiMail 未返回可用积分"}
-    return {"ok": True, "message": f"连接成功，可用积分 {points:g}"}
+    info = response.extensions.get("kaikai_info", "")
+    return {"ok": True, "message": f"连接成功，可用积分 {points:g}（{info}）"}
 
 
 def _test_mailbox(driver_type: str, extra: dict, definition) -> dict:

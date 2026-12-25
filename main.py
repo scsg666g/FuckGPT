@@ -117,6 +117,8 @@ async def lifespan(app: FastAPI):
     from core.lifecycle import lifecycle_manager
     lifecycle_manager.start()
     yield
+    from core.kaikaimail_auto import auto_run
+    auto_run.stop()
     from core.lifecycle import lifecycle_manager as _lifecycle_manager
     _lifecycle_manager.stop()
     from features.kakao_pipeline.reconciler import kakao_pipeline_reconciler as _kakao_pipeline_reconciler

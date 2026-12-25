@@ -1,16 +1,17 @@
-import re
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Path, Response
 from pydantic import BaseModel, Field
 
-from core.kaikaimail import KaikaiMailError, read_kaikaimail_json, request_kaikaimail
+from core.kaikaimail import (
+    EXPORT_ID_PATTERN, KaikaiMailError, download_export_content, export_summary, platform_overview,
+    read_kaikaimail_json, request_kaikaimail,
+)
+from core.kaikaimail_auto import AutoPlan, auto_run
 from core.kaikaimail_pool import append_kaikaimail_pool, kaikaimail_pool_path
 from infrastructure.provider_settings_repository import ProviderSettingsRepository
 
 router = APIRouter(prefix="/kaikaimail", tags=["kaikaimail"])
-EXPORT_ID_PATTERN = r"^uex_[A-Za-z0-9_-]{1,100}$"
-EXPORT_STATUSES = {"queued", "running", "writing", "completed", "failed", "reversed"}
 ExportID = Annotated[str, Path(pattern=EXPORT_ID_PATTERN)]
 
 
@@ -53,18 +54,40 @@ def _read_result(response, field: str):
 
 
 def _export_summary(response):
-    result = _read_result(response, "export")
-    export_id, status = result.get("id"), result.get("status")
-    if not isinstance(export_id, str) or not re.fullmatch(EXPORT_ID_PATTERN, export_id):
-        raise HTTPException(502, "KaikaiMail 未返回有效的提取任务编号")
-    if not isinstance(status, str) or status not in EXPORT_STATUSES:
-        raise HTTPException(502, "KaikaiMail 未返回有效的任务状态")
-    return {
-        "id": export_id,
-        "status": status,
-        "actual_count": result.get("actual_count"),
-        "charged_cents": result.get("charged_cents"),
-    }
+    try:
+        return export_summary(response)
+    except KaikaiMailError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+
+
+@router.get("/overview")
+def overview(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return platform_overview(_config())
+    except KaikaiMailError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+
+
+@router.get("/auto")
+def auto_status(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return auto_run.snapshot()
+
+
+@router.post("/auto/start")
+def start_auto(body: AutoPlan):
+    try:
+        auto_run.start(body, _config)
+    except KaikaiMailError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    return auto_run.snapshot()
+
+
+@router.post("/auto/stop")
+def stop_auto():
+    auto_run.stop()
+    return auto_run.snapshot()
 
 
 @router.get("/inventory")
@@ -100,13 +123,10 @@ def get_export(export_id: ExportID):
 
 
 def _download(config: dict, export_id: str):
-    response = _request(config, "GET", f"/exports/{export_id}/download")
-    if not response.is_success:
-        _read_result(response, "export")
-    content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
-    if content_type not in {"text/plain", "application/octet-stream"}:
-        raise HTTPException(502, "KaikaiMail 未返回 TXT 文件")
-    return response.content
+    try:
+        return download_export_content(config, export_id)
+    except KaikaiMailError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
 
 
 @router.get("/exports/{export_id}/download")

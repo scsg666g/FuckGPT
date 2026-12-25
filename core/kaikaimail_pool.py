@@ -73,14 +73,16 @@ def _merge_pool(existing: str, export_text: str, *, split_alias: bool) -> tuple[
     if not exported:
         raise ValueError("提取文件没有可保存的邮箱")
 
-    payload = []
-    if existing.strip():
+    # New pools use one plain email----URL row per line, even with a .json suffix.
+    # Keep existing structured pools intact, including any additional fields.
+    payload = None
+    if existing.lstrip().startswith(("[", "{")):
         try:
             payload = json.loads(existing)
         except json.JSONDecodeError as exc:
-            if existing.lstrip().startswith(("[", "{")):
-                raise ValueError("现有邮箱池 JSON 格式有误") from exc
-            payload = None
+            raise ValueError(
+                f"现有邮箱池 JSON 格式有误，第 {exc.lineno} 行第 {exc.colno} 列，请勿混用 JSON 和逐行文本"
+            ) from exc
 
     current = parse_api_mailbox_rows(existing) if payload is None else parse_api_mailbox_json(payload)
     known = {entry.key for entry in current}
@@ -97,7 +99,9 @@ def _merge_pool(existing: str, export_text: str, *, split_alias: bool) -> tuple[
 
     if payload is None:
         newline = "\r\n" if "\r\n" in existing else "\n"
-        separator = "" if existing.endswith(("\r", "\n")) else newline
+        if not existing.strip():
+            existing = ""
+        separator = "" if not existing or existing.endswith(("\r", "\n")) else newline
         return existing + separator + newline.join(rows) + newline, len(rows), aliases_added
 
     if isinstance(payload, dict) and "mailboxes" in payload:

@@ -338,6 +338,14 @@ body {
 .dialog-panel-md { max-width: 720px; }
 .dialog-panel-lg { max-width: 1024px; }
 
+@media (min-width: 768px) and (max-height: 820px) {
+  .kaikai-panel > header,
+  .kaikai-panel > footer { padding-block: 10px; }
+  .kaikai-panel > div { padding-block: 12px; gap: 12px; }
+  .kaikai-panel section > .grid > div { padding-block: 10px; }
+  .kaikai-panel .control-surface { padding-block: 5px; }
+}
+
 /* ================================================================
    Form controls
    ================================================================ */

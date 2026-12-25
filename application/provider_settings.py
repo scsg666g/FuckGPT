@@ -59,6 +59,12 @@ class ProviderSettingsService:
 
     def save_setting(self, payload: dict) -> dict:
         config = dict(payload.get("config") or {})
+        if (payload.get("provider_type"), payload.get("provider_key")) == ("mailbox_connection", "kaikaimai"):
+            from core.kaikaimail import KaikaiMailError, connection_options
+            try:
+                connection_options({**config, **(payload.get("auth") or {})})
+            except KaikaiMailError as exc:
+                raise ValueError(str(exc)) from exc
         if (payload.get("provider_type"), payload.get("provider_key")) == ("push", "cpa"):
             for key in _CPA_PUSH_NUMBER_FIELDS:
                 if key in config:

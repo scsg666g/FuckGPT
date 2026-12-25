@@ -1,3 +1,4 @@
+import { errorMessage } from './kaikaiMail'
 import { useEffect, useState, type FormEvent } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import { Download, RefreshCw, X } from 'lucide-react'
@@ -32,16 +33,6 @@ function newRequestId() {
     throw new Error('无法生成订单编号，请刷新页面后重试。')
   }
   return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
-}
-
-function errorMessage(error: unknown) {
-  if (!(error instanceof Error)) return '操作失败'
-  try {
-    const { detail } = JSON.parse(error.message)
-    return typeof detail === 'string' ? detail : '请求参数有误'
-  } catch {
-    return error.message
-  }
 }
 
 function restoreAttempt(): Attempt | null {

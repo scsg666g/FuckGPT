@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { ExternalLink, Eye, EyeOff, FlaskConical, Pencil, Save, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { Toggle } from './ProviderCards'
+import { Toggle } from '@/components/ui/Toggle'
 import { apiFetch } from '@/lib/utils'
 
 type Connection = { address: string; timeout: number; has_key: boolean; enabled: boolean }
