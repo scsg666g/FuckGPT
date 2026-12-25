@@ -23,7 +23,7 @@ type LogGroup = {
 };
 
 const MAIN_GROUP_ID = "__main__";
-const INITIAL_EVENT_LIMIT = 1000;
+const INITIAL_EVENT_LIMIT = 200;
 const LOAD_OLDER_LIMIT = 500;
 
 function classifyLine(line: string): string {

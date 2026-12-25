@@ -110,10 +110,12 @@ export default function TaskHistory() {
   const [terminatingId, setTerminatingId] = useState("");
   const [selectedTaskId, setSelectedTaskId] = useState("");
   const [error, setError] = useState("");
-  const latestLoad = useRef(0);
+  const latestLoad = useRef<AbortController | null>(null);
 
   const load = useCallback(async (manual = false) => {
-    const requestId = ++latestLoad.current;
+    latestLoad.current?.abort();
+    const request = new AbortController();
+    latestLoad.current = request;
     setLoading(true);
     setRefreshed(false);
     setError("");
@@ -125,23 +127,26 @@ export default function TaskHistory() {
       if (status) params.set("status", status);
       if (platform) params.set("platform", platform);
       if (type) params.set("type", type);
-      const data = await apiFetch(`/tasks?${params.toString()}`, manual ? { cache: "no-store" } : undefined);
-      if (requestId !== latestLoad.current) return;
+      const data = await apiFetch(`/tasks?${params.toString()}`, {
+        signal: request.signal, cache: manual ? "no-store" : "default",
+      });
+      if (request.signal.aborted) return;
       setItems(data.items || []);
       setTotal(Number(data.total || 0));
       setRunning(Number(data.running || 0));
       setRefreshed(manual);
     } catch (exc: unknown) {
-      if (requestId === latestLoad.current) {
+      if (!request.signal.aborted) {
         setError(manual ? t("taskHistory.refreshFailed") : (exc instanceof Error ? exc.message : t("taskHistory.loadFailed")));
       }
     } finally {
-      if (requestId === latestLoad.current) setLoading(false);
+      if (!request.signal.aborted) setLoading(false);
     }
   }, [offset, platform, status, t, type]);
 
   useEffect(() => {
     load();
+    return () => latestLoad.current?.abort();
   }, [load]);
 
   const platforms = useMemo(() => {

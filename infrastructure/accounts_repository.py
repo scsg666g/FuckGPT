@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import func
+from sqlalchemy import delete, func
 from sqlmodel import Session, select
 
 from core.account_display import build_account_display_summary
@@ -14,7 +14,7 @@ from core.account_graph import (
     load_account_graphs,
     matches_status_filter,
     patch_account_graph,
-    purge_account_graph,
+    purge_account_graphs,
     sync_account_graph,
 )
 from core.platform_accounts import resolve_primary_token
@@ -523,17 +523,23 @@ class AccountsRepository:
             return self._load_records(session, [model])[0]
 
     def delete(self, account_id: int) -> bool:
-        with Session(engine) as session:
-            model = session.get(AccountModel, account_id)
-            if not model:
-                return False
-            from core.mailbox_lifecycle import MailboxAllocationLifecycle
+        return bool(self.delete_batch([account_id]))
 
-            MailboxAllocationLifecycle().archive_account_mailbox(account_id)
-            purge_account_graph(session, account_id)
-            session.delete(model)
-            session.commit()
-            return True
+    def delete_batch(self, account_ids: list[int]) -> set[int]:
+        from core.mailbox_lifecycle import MailboxAllocationLifecycle
+
+        with Session(engine) as session, session.begin():
+            # Acquire the SQLite writer before checking which IDs still exist.
+            if session.get_bind().dialect.name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            found = session.exec(
+                select(AccountModel.id).where(AccountModel.id.in_(account_ids))
+            ).all()
+            if found:
+                MailboxAllocationLifecycle.archive_account_mailboxes(session, found)
+                purge_account_graphs(session, found)
+                session.execute(delete(AccountModel).where(AccountModel.id.in_(found)))
+            return set(found)
 
     def import_lines(self, platform: str, lines: list[AccountImportLine]) -> int:
         created = 0

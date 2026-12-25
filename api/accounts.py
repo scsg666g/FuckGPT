@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import io
-from typing import Any, Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Response
 from fastapi.responses import StreamingResponse
@@ -35,6 +35,10 @@ class AccountUpdateRequest(BaseModel):
     cashier_url: Optional[str] = None
     region: Optional[str] = None
     trial_end_time: Optional[int] = None
+
+
+class BatchDeleteRequest(BaseModel):
+    ids: list[Annotated[int, Field(strict=True, gt=0, le=2**63 - 1)]] = Field(min_length=1)
 
 
 class ImportRequest(BaseModel):
@@ -341,6 +345,11 @@ def update_account(account_id: int, body: AccountUpdateRequest):
     if not item:
         raise HTTPException(404, "账号不存在")
     return item
+
+
+@router.post("/batch-delete")
+def batch_delete_accounts(payload: BatchDeleteRequest):
+    return service.delete_accounts(payload.ids)
 
 
 @router.delete("/{account_id}")

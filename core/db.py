@@ -289,6 +289,7 @@ class MailboxResourceModel(SQLModel, table=True):
 
     __tablename__ = "mailbox_resources"
     __table_args__ = (
+        Index("ix_mailbox_resources_updated_id", "updated_at", "id"),
         UniqueConstraint("provider_name", "resource_identifier", name="uq_mailbox_resources_provider_identifier"),
         UniqueConstraint("provider_name", "address", name="uq_mailbox_resources_provider_address"),
     )
@@ -324,6 +325,7 @@ class MailboxAllocationModel(SQLModel, table=True):
     __tablename__ = "mailbox_allocations"
     __table_args__ = (
         UniqueConstraint("attempt_id", name="uq_mailbox_allocations_attempt"),
+        Index("ix_mailbox_allocations_latest", "resource_id", "started_at", "id"),
         Index(
             "uq_mailbox_allocations_active_resource",
             "resource_id",
@@ -616,6 +618,7 @@ class KakaoPipelineModel(SQLModel, table=True):
 
 class TaskModel(SQLModel, table=True):
     __tablename__ = "tasks"
+    __table_args__ = (Index("ix_tasks_created_id", "created_at", "id"),)
 
     id: str = Field(primary_key=True)
     type: str = Field(index=True)
@@ -931,6 +934,9 @@ def init_db():
     _ensure_column("kakao_pipelines", "archive_reason", "TEXT DEFAULT ''")
     _ensure_column("kakao_pipelines", "archive_disposition", "TEXT DEFAULT ''")
     _ensure_column("kakao_pipelines", "purged_at", "DATETIME")
+    _ensure_index("tasks", "ix_tasks_created_id", ("created_at", "id"))
+    _ensure_index("mailbox_allocations", "ix_mailbox_allocations_latest", ("resource_id", "started_at", "id"))
+    _ensure_index("mailbox_resources", "ix_mailbox_resources_updated_id", ("updated_at", "id"))
     _ensure_index(
         "accounts",
         "ix_accounts_platform_created_id",

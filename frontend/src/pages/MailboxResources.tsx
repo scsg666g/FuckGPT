@@ -83,6 +83,9 @@ type MailMessage = {
 
 type MailboxPayload = {
   items: MailboxResource[];
+  total: number;
+  counts: Record<string, number>;
+  providers: string[];
   paths?: Record<string, string>;
   api_mailbox_pool?: { total: number; allocatable: number } | { error: string };
 };
@@ -122,10 +125,6 @@ const statusOptions = [
   { value: "archived", label: "已归档" },
   { value: "disabled", label: "禁用" },
 ];
-
-function resourceStatus(status: string) {
-  return status === "registered" ? "bound" : status;
-}
 
 function isOutsideApiPool(resource: MailboxResource) {
   return resource.status === "available" && resource.in_api_pool === false;
@@ -653,11 +652,14 @@ function DetailModal({
 }
 
 export default function MailboxResources() {
-  const [payload, setPayload] = useState<MailboxPayload>({ items: [] });
+  const [payload, setPayload] = useState<MailboxPayload>({ items: [], total: 0, counts: {}, providers: [] });
   const [statusFilter, setStatusFilter] = useState("all");
   const [providerFilter, setProviderFilter] = useState("all");
   const [search, setSearch] = useState("");
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [searchDraft, setSearchDraft] = useState("");
+  const [selected, setSelected] = useState<Map<string, MailboxResource>>(new Map());
+  const [selectingAll, setSelectingAll] = useState(false);
+  const selectionRequest = useRef<AbortController | null>(null);
   const [page, setPage] = useState(1);
   const [detail, setDetail] = useState<MailboxDetail | null>(null);
   const [mailDialog, setMailDialog] = useState<{ resource: MailboxResource; messages: MailMessage[]; loading: boolean; error: string } | null>(null);
@@ -672,88 +674,65 @@ export default function MailboxResources() {
   const tableScroll = useRef<HTMLDivElement>(null);
   const pool = payload.api_mailbox_pool;
 
-  const { counts, providers } = useMemo(() => {
-    const counts = new Map<string, number>();
-    const providers = new Set<string>();
-    for (const item of payload.items) {
-      const status = resourceStatus(item.status);
-      counts.set(status, (counts.get(status) ?? 0) + 1);
-      if (item.provider) providers.add(item.provider);
-    }
-    return { counts, providers: [...providers].sort() };
-  }, [payload.items]);
-
-  const visibleResources = useMemo(() => {
-    const needle = search.trim().toLowerCase();
-    const available: MailboxResource[] = [];
-    const other: MailboxResource[] = [];
-    for (const item of payload.items) {
-      if (statusFilter === "all" && item.status === "archived") continue;
-      if (statusFilter === "outside_api_pool") {
-        if (!isOutsideApiPool(item)) continue;
-      } else if (statusFilter !== "all" && resourceStatus(item.status) !== statusFilter) {
-        continue;
-      }
-      if (providerFilter !== "all" && item.provider !== providerFilter) continue;
-      if (needle) {
-        const haystack = [
-          item.address,
-          item.parent_email,
-          item.login_account,
-          item.provider,
-          item.chatgpt_account_email,
-          item.chatgpt_account_id ? String(item.chatgpt_account_id) : "",
-        ].join(" ").toLowerCase();
-        if (!haystack.includes(needle)) continue;
-      }
-      (item.status === "available" ? available : other).push(item);
-    }
-    return available.concat(other);
-  }, [payload.items, providerFilter, search, statusFilter]);
-
-  const totalPages = Math.max(1, Math.ceil(visibleResources.length / MAILBOX_PAGE_SIZE));
+  const { items: pageResources, total, counts, providers } = payload;
+  const totalPages = Math.max(1, Math.ceil(total / MAILBOX_PAGE_SIZE));
   const currentPage = Math.min(page, totalPages);
   const pageStart = (currentPage - 1) * MAILBOX_PAGE_SIZE;
-  const pageResources = visibleResources.slice(pageStart, pageStart + MAILBOX_PAGE_SIZE);
+  const selectedResources = useMemo(() => [...selected.values()], [selected]);
+  const selectedCount = selected.size;
+  const allVisibleSelected = total > 0 && selectedCount === total && pageResources.every(item => selected.has(item.id));
+  const selectedRegistrableCount = selectedResources.filter((item) => item.status === "available" && !item.chatgpt_account_id).length;
+  const selectedRestorableCount = selectedResources.filter((item) => item.status === "pending_review" && item.mailbox_address_id && item.allocation_id).length;
+  const filters = new URLSearchParams({ status: statusFilter, provider: providerFilter, search }).toString();
+  const selectionDisabled = loading || selectingAll || Boolean(bulkAction) || searchDraft.trim() !== search;
+
+  useEffect(() => {
+    if (searchDraft.trim() === search) return;
+    const timer = window.setTimeout(() => {
+      setSearch(searchDraft.trim());
+      setPage(1);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [searchDraft, search]);
 
   useEffect(() => {
     tableScroll.current?.scrollTo(0, 0);
-  }, [currentPage, providerFilter, search, statusFilter]);
-
-  const selectedResources = useMemo(() => {
-    return selectedIds.size ? payload.items.filter((item) => selectedIds.has(item.id)) : [];
-  }, [payload.items, selectedIds]);
-  const visibleIds = useMemo(() => visibleResources.map((item) => item.id), [visibleResources]);
-  const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedIds.has(id));
-  const selectedCount = selectedIds.size;
-  const selectedRegistrableCount = selectedResources.filter((item) => item.status === "available" && !item.chatgpt_account_id).length;
-  const selectedRestorableCount = selectedResources.filter((item) => item.status === "pending_review" && item.mailbox_address_id && item.allocation_id).length;
+  }, [currentPage, filters]);
 
   useEffect(() => {
-    setSelectedIds((current) => {
-      if (!current.size) return current;
-      const existing = new Set(payload.items.map((item) => item.id));
-      const next = new Set([...current].filter((id) => existing.has(id)));
-      return next.size === current.size ? current : next;
-    });
-  }, [payload.items]);
+    setSelected(new Map());
+    setSelectingAll(false);
+    return () => selectionRequest.current?.abort();
+  }, [filters]);
 
-  const toggleOne = (id: string) => {
-    setSelectedIds((current) => {
-      const next = new Set(current);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
+  const toggleOne = (resource: MailboxResource) => {
+    setSelected((current) => {
+      const next = new Map(current);
+      if (next.has(resource.id)) next.delete(resource.id);
+      else next.set(resource.id, resource);
       return next;
     });
   };
 
-  const toggleVisible = () => {
-    setSelectedIds((current) => {
-      const next = new Set(current);
-      if (allVisibleSelected) visibleIds.forEach((id) => next.delete(id));
-      else visibleIds.forEach((id) => next.add(id));
-      return next;
-    });
+  const toggleVisible = async () => {
+    if (allVisibleSelected) {
+      setSelected(new Map());
+      return;
+    }
+    const request = new AbortController();
+    selectionRequest.current = request;
+    setSelectingAll(true);
+    setError("");
+    try {
+      const data: MailboxPayload = await apiFetch(
+        `/mailboxes/resources?summary=true&page=1&select_all=true&${filters}`, { signal: request.signal },
+      );
+      if (!request.signal.aborted) setSelected(new Map(data.items.map(item => [item.id, item])));
+    } catch {
+      if (!request.signal.aborted) setError("全选筛选结果失败，请重试。");
+    } finally {
+      if (!request.signal.aborted) setSelectingAll(false);
+    }
   };
 
   const load = useCallback(async () => {
@@ -763,14 +742,38 @@ export default function MailboxResources() {
     setLoading(true);
     setError("");
     try {
-      const data: MailboxPayload = await apiFetch("/mailboxes/resources?summary=true", { signal: request.signal });
-      if (!request.signal.aborted) setPayload(data);
+      const data: MailboxPayload = await apiFetch(
+        `/mailboxes/resources?summary=true&page=${page}&page_size=${MAILBOX_PAGE_SIZE}&${filters}`,
+        { signal: request.signal },
+      );
+      if (request.signal.aborted) return;
+      if (data.total == null) {
+        setError("请重启后端以启用邮箱分页。");
+        return;
+      }
+      const last = Math.max(1, Math.ceil(data.total / MAILBOX_PAGE_SIZE));
+      if (page > last) {
+        setPage(last);
+        return;
+      }
+      setPayload(data);
+      setSelected(current => {
+        if (!current.size) return current;
+        const next = new Map(current);
+        for (const item of data.items) {
+          if (next.has(item.id)) next.set(item.id, item);
+        }
+        return next;
+      });
     } catch {
-      if (!request.signal.aborted) setError("加载邮箱资源失败，请重试。");
+      if (!request.signal.aborted) {
+        setPayload({ items: [], total: 0, counts: {}, providers: [] });
+        setError("加载邮箱资源失败，请重试。");
+      }
     } finally {
       if (!request.signal.aborted) setLoading(false);
     }
-  }, []);
+  }, [filters, page]);
 
   useEffect(() => {
     load();
@@ -809,6 +812,9 @@ export default function MailboxResources() {
     if (!confirm(`归档邮箱 ${resource.address}？资源会从日常使用中隐藏，但分配和绑定历史会保留。`)) return;
     await apiFetch(`/mailboxes/accounts/${resource.mailbox_account_id}`, { method: "DELETE" });
     if (detail?.resource.id === resource.id) setDetail(null);
+    setSelected(current => new Map([...current].filter(([, item]) =>
+      item.mailbox_account_id !== resource.mailbox_account_id
+    )));
     await load();
   };
 
@@ -871,7 +877,7 @@ export default function MailboxResources() {
     setRegisterCandidates([]);
     setRegisterTask({ resource: candidates[0], taskId: firstTask, status: null });
     setNotice(`已创建 ${taskIds.length}/${candidates.length} 个注册任务`);
-    setSelectedIds(new Set());
+    setSelected(new Map());
   };
 
   const runBulkAction = async (action: string) => {
@@ -913,7 +919,7 @@ export default function MailboxResources() {
             failures.push(exc instanceof Error ? exc.message : "恢复失败");
           }
         }
-        setSelectedIds((current) => new Set([...current].filter((id) => !restoredIds.has(id))));
+        setSelected((current) => new Map([...current].filter(([id]) => !restoredIds.has(id))));
         await load();
         setNotice(`已恢复 ${restoredIds.size} 个邮箱，失败 ${failures.length} 个`);
         if (failures.length) setError(`恢复失败的邮箱保留选中状态。${failures[0]}`);
@@ -923,10 +929,23 @@ export default function MailboxResources() {
         const accountIds = Array.from(new Set(items.map((item) => item.mailbox_account_id).filter(Boolean)));
         if (accountIds.length === 0) throw new Error("选中项里没有可归档资源");
         if (!confirm(`归档 ${accountIds.length} 个邮箱资源？分配和绑定历史会保留。`)) return;
-        await Promise.all(accountIds.map((id) => apiFetch(`/mailboxes/accounts/${id}`, { method: "DELETE" })));
-        setNotice(`已归档 ${accountIds.length} 个邮箱资源`);
+        const archived = new Set<string>();
+        for (const id of accountIds) {
+          try {
+            await apiFetch(`/mailboxes/accounts/${id}`, { method: "DELETE" });
+            archived.add(id);
+          } catch {
+            setSelected(current => new Map([...current].filter(([, item]) =>
+              !archived.has(item.mailbox_account_id)
+            )));
+            await load();
+            setError(`已归档 ${archived.size} 个，剩余 ${accountIds.length - archived.size} 个未确认，已停止归档。请刷新后核对。`);
+            return;
+          }
+        }
+        setNotice(`已归档 ${archived.size} 个邮箱资源`);
       }
-      setSelectedIds(new Set());
+      setSelected(new Map());
       await load();
     } catch (exc: any) {
       setError(exc?.message || "批量操作失败");
@@ -964,7 +983,7 @@ export default function MailboxResources() {
             {payload.paths?.accounts ? <span className="break-all">JSON: {payload.paths.accounts}</span> : "本地邮箱资源"}
           </div>
         </div>
-        <Button variant="outline" size="sm" onClick={() => { setNotice(""); load(); }} disabled={loading}>
+        <Button variant="outline" size="sm" onClick={() => { setNotice(""); setSelected(new Map()); load(); }} disabled={selectionDisabled}>
           <RefreshCw className="mr-2 h-4 w-4" />
           {loading ? "刷新中" : "刷新列表"}
         </Button>
@@ -986,8 +1005,8 @@ export default function MailboxResources() {
           <div className="relative w-full min-w-[220px] sm:w-72">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
             <input
-              value={search}
-              onChange={(event) => { setSearch(event.target.value); setPage(1); }}
+              value={searchDraft}
+              onChange={(event) => setSearchDraft(event.target.value)}
               placeholder="搜索邮箱、来源、账号"
               className="control-surface control-surface-compact pl-8"
             />
@@ -1004,17 +1023,17 @@ export default function MailboxResources() {
             ))}
           </select>
           <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)]">
-            <span className="rounded border border-[var(--border)] bg-[var(--bg-card)] px-2 py-1">总计 {payload.items.length}</span>
+            <span className="rounded border border-[var(--border)] bg-[var(--bg-card)] px-2 py-1">总计 {Object.values(counts).reduce((sum, n) => sum + n, 0)}</span>
             {selectedCount ? <span className="rounded border border-[var(--accent-edge)] bg-[var(--accent-soft)] px-2 py-1 text-[var(--text-primary)]">已选 {selectedCount}</span> : null}
-            <span className="rounded border border-[var(--border)] bg-[var(--bg-card)] px-2 py-1">已绑定 {counts.get("bound") ?? 0}</span>
-            <span className="rounded border border-[var(--border)] bg-[var(--bg-card)] px-2 py-1">已分配 {counts.get("allocated") ?? 0}</span>
+            <span className="rounded border border-[var(--border)] bg-[var(--bg-card)] px-2 py-1">已绑定 {counts.bound ?? 0}</span>
+            <span className="rounded border border-[var(--border)] bg-[var(--bg-card)] px-2 py-1">已分配 {counts.allocated ?? 0}</span>
             <button
               type="button"
               aria-pressed={statusFilter === "available"}
               className={`rounded border px-2 py-1 ${statusFilter === "available" ? "border-[var(--accent-edge)] bg-[var(--accent-soft)] text-[var(--text-primary)]" : "border-[var(--border)] bg-[var(--bg-card)]"}`}
               onClick={() => { setStatusFilter(statusFilter === "available" ? "all" : "available"); setPage(1); }}
             >
-              台账可用 {counts.get("available") ?? 0}
+              台账可用 {counts.available ?? 0}
             </button>
             {pool && "allocatable" in pool && (
               <span
@@ -1024,11 +1043,11 @@ export default function MailboxResources() {
                 当前池可分配 {pool.allocatable} / {pool.total}
               </span>
             )}
-            {Boolean(counts.get("archived")) && (
-              <span className="rounded border border-[var(--border)] bg-[var(--bg-card)] px-2 py-1">已归档 {counts.get("archived")}</span>
+            {Boolean(counts.archived) && (
+              <span className="rounded border border-[var(--border)] bg-[var(--bg-card)] px-2 py-1">已归档 {counts.archived}</span>
             )}
           </div>
-          <div className="ml-auto text-xs text-[var(--text-muted)]">匹配 {visibleResources.length}</div>
+          <div className="ml-auto text-xs text-[var(--text-muted)]">匹配 {total}</div>
         </div>
         {pool && "error" in pool && (
           <p role="status" className="px-3 pb-3 text-xs text-amber-600 dark:text-amber-400">{pool.error}</p>
@@ -1036,26 +1055,26 @@ export default function MailboxResources() {
         {selectedCount > 0 ? (
           <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border)] px-3 py-2">
             <span className="mr-1 text-xs text-[var(--text-muted)]">选中 {selectedCount}</span>
-            <Button variant="outline" size="sm" onClick={() => runBulkAction("copy")} disabled={Boolean(bulkAction)} className="h-7 px-2.5 text-xs">
+            <Button variant="outline" size="sm" onClick={() => runBulkAction("copy")} disabled={selectionDisabled} className="h-7 px-2.5 text-xs">
               <Copy className="mr-1.5 h-3.5 w-3.5" />
               复制
             </Button>
-            <Button variant="outline" size="sm" onClick={() => runBulkAction("register")} disabled={Boolean(bulkAction) || selectedRegistrableCount === 0} className="h-7 px-2.5 text-xs">
+            <Button variant="outline" size="sm" onClick={() => runBulkAction("register")} disabled={selectionDisabled || selectedRegistrableCount === 0} className="h-7 px-2.5 text-xs">
               <UserPlus className="mr-1.5 h-3.5 w-3.5" />
               注册可用({selectedRegistrableCount})
             </Button>
-            <Button variant="outline" size="sm" onClick={() => runBulkAction("release")} disabled={Boolean(bulkAction)} className="h-7 px-2.5 text-xs">
+            <Button variant="outline" size="sm" onClick={() => runBulkAction("release")} disabled={selectionDisabled} className="h-7 px-2.5 text-xs">
               <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
               释放
             </Button>
-            <Button variant="outline" size="sm" onClick={() => runBulkAction("delete")} disabled={Boolean(bulkAction)} className="h-7 px-2.5 text-xs text-red-400 hover:text-red-300">
+            <Button variant="outline" size="sm" onClick={() => runBulkAction("delete")} disabled={selectionDisabled} className="h-7 px-2.5 text-xs text-red-400 hover:text-red-300">
               <Trash2 className="mr-1.5 h-3.5 w-3.5" />
               归档资源
             </Button>
-            <Button variant="ghost" size="sm" onClick={() => setSelectedIds(new Set())} disabled={Boolean(bulkAction)} className="h-7 px-2.5 text-xs">
+            <Button variant="ghost" size="sm" onClick={() => setSelected(new Map())} disabled={selectionDisabled} className="h-7 px-2.5 text-xs">
               取消选择
             </Button>
-            <Button variant="outline" size="sm" onClick={() => runBulkAction("restore")} disabled={Boolean(bulkAction) || selectedRestorableCount === 0} className="h-7 px-2.5 text-xs">
+            <Button variant="outline" size="sm" onClick={() => runBulkAction("restore")} disabled={selectionDisabled || selectedRestorableCount === 0} className="h-7 px-2.5 text-xs">
               <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
               {bulkAction === "restore" ? "恢复中…" : `全部恢复可用(${selectedRestorableCount})`}
             </Button>
@@ -1082,7 +1101,7 @@ export default function MailboxResources() {
                     type="checkbox"
                     checked={allVisibleSelected}
                     onChange={toggleVisible}
-                    disabled={visibleIds.length === 0}
+                    disabled={!total || selectionDisabled}
                     aria-label="全选筛选结果"
                     title="全选筛选结果（含其他页）"
                     className="checkbox-accent rounded-[3px] border-[var(--border)] bg-transparent text-[var(--text-primary)] focus:ring-[var(--text-primary)] focus:ring-offset-0"
@@ -1092,8 +1111,8 @@ export default function MailboxResources() {
                   <div className="flex items-center gap-2">
                     邮箱号
                     <Button type="button" variant="outline" size="sm" className="h-6 px-2 text-xs"
-                      disabled={visibleIds.length === 0} onClick={toggleVisible}>
-                      {allVisibleSelected ? "取消全选" : "全选筛选结果"}
+                      disabled={!total || selectionDisabled} onClick={toggleVisible}>
+                      {selectingAll ? "选择中…" : allVisibleSelected ? "取消全选" : "全选筛选结果"}
                     </Button>
                   </div>
                 </th>
@@ -1105,7 +1124,7 @@ export default function MailboxResources() {
               </tr>
             </thead>
             <tbody>
-              {visibleResources.length === 0 && (
+              {total === 0 && (
                 <tr>
                   <td colSpan={7} className="px-4 py-24 text-center">
                     <div className="flex flex-col items-center justify-center space-y-3">
@@ -1122,14 +1141,15 @@ export default function MailboxResources() {
               {pageResources.map((resource) => (
                 <tr
                   key={resource.id}
-                  className={`group cursor-pointer border-b border-[var(--border)]/30 transition-colors hover:bg-[var(--text-primary)]/[0.02] ${selectedIds.has(resource.id) ? "bg-[var(--accent-soft)]" : ""}`}
+                  className={`group cursor-pointer border-b border-[var(--border)]/30 transition-colors hover:bg-[var(--text-primary)]/[0.02] ${selected.has(resource.id) ? "bg-[var(--accent-soft)]" : ""}`}
                   onClick={() => openDetail(resource)}
                 >
                   <td className="px-3 py-2.5 align-top" onClick={(event) => event.stopPropagation()}>
                     <input
                       type="checkbox"
-                      checked={selectedIds.has(resource.id)}
-                      onChange={() => toggleOne(resource.id)}
+                      checked={selected.has(resource.id)}
+                      onChange={() => toggleOne(resource)}
+                      disabled={selectionDisabled}
                       className="checkbox-accent rounded-[3px] border-[var(--border)] bg-transparent text-[var(--text-primary)] focus:ring-[var(--text-primary)] focus:ring-offset-0"
                     />
                   </td>
@@ -1180,11 +1200,11 @@ export default function MailboxResources() {
           </table>
         </div>
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-[var(--border)] px-4 py-2.5 text-xs text-[var(--text-muted)]">
-          <span>{visibleResources.length ? `显示 ${pageStart + 1}–${pageStart + pageResources.length} 条，共 ${visibleResources.length} 条` : "共 0 条"}</span>
+          <span>{total ? `显示 ${pageStart + 1}–${pageStart + pageResources.length} 条，共 ${total} 条` : "共 0 条"}</span>
           <div className="flex items-center gap-2">
-            <Button type="button" variant="outline" size="sm" disabled={currentPage === 1} onClick={() => setPage(currentPage - 1)}>上一页</Button>
+            <Button type="button" variant="outline" size="sm" disabled={selectionDisabled || currentPage === 1} onClick={() => setPage(currentPage - 1)}>上一页</Button>
             <span>第 {currentPage} / {totalPages} 页</span>
-            <Button type="button" variant="outline" size="sm" disabled={currentPage === totalPages} onClick={() => setPage(currentPage + 1)}>下一页</Button>
+            <Button type="button" variant="outline" size="sm" disabled={selectionDisabled || currentPage === totalPages} onClick={() => setPage(currentPage + 1)}>下一页</Button>
           </div>
         </div>
       </Card>

@@ -3,7 +3,10 @@ from __future__ import annotations
 import ast
 import csv
 import json
+import logging
 import re
+
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from core.datetime_utils import serialize_datetime
 from domain.accounts import (
@@ -262,6 +265,27 @@ class AccountsService:
 
     def delete_account(self, account_id: int) -> dict:
         return {"ok": self.repository.delete(account_id)}
+
+    def delete_accounts(self, account_ids: list[int]) -> dict:
+        ids = list(dict.fromkeys(account_ids))
+        batch_size = 400
+        deleted = 0
+        missing = []
+        failed = []
+        error = ""
+        for offset in range(0, len(ids), batch_size):
+            batch = ids[offset:offset + batch_size]
+            try:
+                removed = self.repository.delete_batch(batch)
+            except SQLAlchemyError as exc:
+                # Stop on database errors. Do not retry a destructive request automatically.
+                logging.getLogger(__name__).warning("Account deletion rolled back: %s", type(exc).__name__)
+                failed = ids[offset:]
+                error = "存在关联数据约束，当前批次已回滚" if isinstance(exc, IntegrityError) else "数据库操作失败，已停止删除"
+                break
+            deleted += len(removed)
+            missing.extend(i for i in batch if i not in removed)
+        return {"deleted": deleted, "missing_ids": missing, "failed_ids": failed, "error": error}
 
     def import_accounts(self, platform: str, lines: list[str]) -> dict:
         parsed: list[AccountImportLine] = []

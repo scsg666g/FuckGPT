@@ -11,6 +11,7 @@ from typing import Any, Callable, Optional
 
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import defer
 from sqlmodel import Session, select
 
 from application.account_recovery import (
@@ -627,7 +628,7 @@ def list_tasks(
         conditions.append(TaskModel.type == task_type)
 
     with Session(engine) as session:
-        q = select(TaskModel)
+        q = select(TaskModel).options(defer(TaskModel.payload_json))
         count_q = select(func.count()).select_from(TaskModel)
         for condition in conditions:
             q = q.where(condition)

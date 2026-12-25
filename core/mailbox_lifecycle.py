@@ -649,32 +649,34 @@ class MailboxAllocationLifecycle:
             session.commit()
         return result
 
-    def archive_account_mailbox(self, account_id: int) -> int:
-        """Preserve successful history while detaching a soon-to-be-deleted account."""
-
+    @staticmethod
+    def archive_account_mailboxes(session: Session, account_ids: list[int]) -> int:
+        """Detach live references without losing history or committing the caller's transaction."""
         now = _utcnow()
-        with Session(db.engine) as session:
-            links = list(
-                session.exec(
-                    select(MailboxAccountLinkModel).where(MailboxAccountLinkModel.account_id == int(account_id))
-                ).all()
-            )
-            for link in links:
-                resource = session.get(MailboxResourceModel, link.resource_id)
-                if resource:
-                    resource.status = RESOURCE_ARCHIVED
-                    resource.updated_at = now
-                    session.add(resource)
-                link.account_id = None
-                link.archived_at = now
-                session.add(link)
-                allocation = session.get(MailboxAllocationModel, link.allocation_id)
-                if allocation:
-                    allocation.account_id = None
-                    allocation.updated_at = now
-                    session.add(allocation)
-            session.commit()
-            return len(links)
+        links = select(MailboxAccountLinkModel.resource_id).where(
+            MailboxAccountLinkModel.account_id.in_(account_ids)
+        )
+        session.execute(
+            update(MailboxResourceModel)
+            .where(MailboxResourceModel.id.in_(links))
+            .values(status=RESOURCE_ARCHIVED, updated_at=now)
+            .execution_options(synchronize_session=False)
+        )
+        session.execute(
+            update(MailboxAllocationModel)
+            .where(MailboxAllocationModel.account_id.in_(account_ids))
+            .values(account_id=None, updated_at=now)
+        )
+        detached = session.execute(
+            update(MailboxAccountLinkModel)
+            .where(MailboxAccountLinkModel.account_id.in_(account_ids))
+            .values(account_id=None, archived_at=now)
+        )
+        return detached.rowcount
+
+    def archive_account_mailbox(self, account_id: int) -> int:
+        with Session(db.engine) as session, session.begin():
+            return self.archive_account_mailboxes(session, [int(account_id)])
 
     def list_resources(self, *, resource_id: int | None = None) -> list[dict[str, Any]]:
         history = aliased(MailboxAllocationModel)

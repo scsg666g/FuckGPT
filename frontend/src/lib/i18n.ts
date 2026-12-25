@@ -432,6 +432,8 @@ const ZH_MESSAGES = {
   "accounts.refreshAllCreditsTask": "刷新全部 {platform} 账号额度",
   "accounts.deleteSelectedConfirm":
     "确认删除选中的 {count} 个账号？此操作不可撤销。",
+  "accounts.deleteResult": "已删除 {deleted} 个，已不存在 {missing} 个，未完成 {failed} 个。",
+  "accounts.deleteUnknown": "未收到删除结果，请刷新并核对剩余账号后再操作。",
   "accounts.link": "试用链接",
   "accounts.registeredAt": "注册时间",
   "accounts.emptyTitle": "暂无数据",
@@ -1018,6 +1020,8 @@ const EN_MESSAGES: Record<TranslationKey, string> = {
   "accounts.refreshAllCreditsTask": "Refresh all {platform} account credits",
   "accounts.deleteSelectedConfirm":
     "Delete {count} selected accounts? This cannot be undone.",
+  "accounts.deleteResult": "Deleted {deleted}, already missing {missing}, incomplete {failed}.",
+  "accounts.deleteUnknown": "Deletion unconfirmed. Refresh and check the remaining accounts before retrying.",
   "accounts.link": "Trial Link",
   "accounts.registeredAt": "Registered At",
   "accounts.emptyTitle": "No Data",

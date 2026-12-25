@@ -1371,6 +1371,16 @@ function ActionMenu({
   const menuRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
 
+  const deleteAccount = async () => {
+    if (!confirm(`确认删除 ${getAccountEmail(acc)}？`)) return
+    try {
+      await apiFetch(`/accounts/${acc.id}`, { method: 'DELETE' })
+      onDelete()
+    } catch {
+      setToast({ type: 'error', text: '删除未确认，请刷新后核对账号。' })
+    }
+  }
+
   const runAction = (action: any, params: Record<string, any>) => {
     setRunning(action.id)
     setActionTaskStatus(null)
@@ -1644,9 +1654,7 @@ function ActionMenu({
               <button
                 onClick={() => {
                   setOpen(false)
-                  if (confirm(`确认删除 ${getAccountEmail(acc)}？`)) {
-                    apiFetch(`/accounts/${acc.id}`, { method: 'DELETE' }).then(onDelete)
-                  }
+                  void deleteAccount()
                 }}
                 className="w-full px-3 py-2 text-left text-xs text-[#f0b0b0] transition-colors hover:bg-[rgba(239,68,68,0.08)] hover:text-[#ffd5d5]"
               >
@@ -1659,7 +1667,7 @@ function ActionMenu({
       )}
       {actions.length === 0 && !canPush && (
         <button
-          onClick={() => { if (confirm(`确认删除 ${getAccountEmail(acc)}？`)) apiFetch(`/accounts/${acc.id}`, { method: 'DELETE' }).then(onDelete) }}
+          onClick={deleteAccount}
           className="table-action-btn table-action-btn-danger"
         >
           删除
@@ -2446,6 +2454,7 @@ export default function Accounts() {
   const [selectAllFailed, setSelectAllFailed] = useState(false)
   const [actionResult, setActionResult] = useState<{ title: string; payload: any } | null>(null)
   const [bulkDeleting, setBulkDeleting] = useState(false)
+  const [deleteNotice, setDeleteNotice] = useState<{ message: string; error: boolean } | null>(null)
   const [batchRefreshing, setBatchRefreshing] = useState(false)
   const [batchCodexAuthorizing, setBatchCodexAuthorizing] = useState(false)
   const [showRefreshOptions, setShowRefreshOptions] = useState(false)
@@ -2512,6 +2521,7 @@ export default function Accounts() {
 
   useEffect(() => {
     setSelectedIds(new Set())
+    setDeleteNotice(null)
     setSelectingAll(false)
     setSelectAllFailed(false)
     return () => {
@@ -2992,13 +3002,26 @@ export default function Accounts() {
                 onClick={async () => {
                   if (!confirm(t('accounts.deleteSelectedConfirm', { count: selectedCount }))) return
                   setBulkDeleting(true)
+                  setDeleteNotice(null)
                   try {
-                    await Promise.allSettled(
-                      [...selectedIds].map(id => apiFetch(`/accounts/${id}`, { method: 'DELETE' }))
-                    )
+                    const result = await apiFetch('/accounts/batch-delete', {
+                      method: 'POST',
+                      body: JSON.stringify({ ids: [...selectedIds] }),
+                    })
+                    const failed = new Set<number>(result.failed_ids)
+                    setSelectedIds(current => new Set([...current].filter(id => failed.has(id))))
+                    setDeleteNotice({
+                      error: failed.size > 0,
+                      message: t('accounts.deleteResult', {
+                        deleted: result.deleted, missing: result.missing_ids.length, failed: failed.size,
+                      }) + (result.error ? ' ' + result.error : ''),
+                    })
+                  } catch {
+                    // The server may already have committed some batches. Require a fresh selection.
                     setSelectedIds(new Set())
-                    refresh()
+                    setDeleteNotice({ error: true, message: t('accounts.deleteUnknown') })
                   } finally {
+                    refresh()
                     setBulkDeleting(false)
                   }
                 }}
@@ -3045,6 +3068,12 @@ export default function Accounts() {
 
       <Card className="min-h-0 flex-1 overflow-hidden p-0 border border-[var(--border)] shadow-sm">
         <div className="flex h-full min-h-0 flex-col">
+          {deleteNotice && (
+            <p role={deleteNotice.error ? 'alert' : 'status'}
+              className={`shrink-0 border-b border-[var(--border)] px-3 py-2 text-xs ${deleteNotice.error ? 'text-red-500' : 'text-emerald-500'}`}>
+              {deleteNotice.message}
+            </p>
+          )}
           {selectAllFailed && (
             <p role="alert" className="shrink-0 border-b border-[var(--border)] px-3 py-2 text-xs text-red-500">
               {t('accounts.selectAllFailed')}
@@ -3070,7 +3099,7 @@ export default function Accounts() {
                   type="checkbox"
                   checked={allSelectedOnPage}
                   onChange={togglePage}
-                  disabled={selectingAll || loading || pageIds.length === 0}
+                  disabled={bulkDeleting || selectingAll || loading || pageIds.length === 0}
                   aria-label={t('accounts.selectPage')}
                   className="checkbox-accent rounded-[3px] border-[var(--border)] focus:ring-[var(--text-primary)] focus:ring-offset-0 bg-transparent text-[var(--text-primary)]"
                 />
@@ -3139,7 +3168,7 @@ export default function Accounts() {
                     type="checkbox"
                     checked={selectedIds.has(acc.id)}
                     onChange={() => toggleOne(acc.id)}
-                    disabled={selectingAll || loading}
+                    disabled={bulkDeleting || selectingAll || loading}
                     className="checkbox-accent rounded-[3px] border-[var(--border)] focus:ring-[var(--text-primary)] focus:ring-offset-0 bg-transparent text-[var(--text-primary)] transition-all opacity-40 group-hover:opacity-100 data-[state=checked]:opacity-100"
                   />
                 </td>
@@ -3258,7 +3287,14 @@ export default function Accounts() {
                     <ActionMenu
                       acc={acc}
                       onDetail={() => setDetail(acc)}
-                      onDelete={refresh}
+                      onDelete={() => {
+                        setSelectedIds(current => {
+                          const next = new Set(current)
+                          next.delete(acc.id)
+                          return next
+                        })
+                        refresh()
+                      }}
                       onResult={(title, payload) => setActionResult({ title, payload })}
                       onChanged={refresh}
                       canPush={pushTargets.length > 0}

@@ -1638,15 +1638,14 @@ def sync_all_account_graphs(session: Session) -> None:
             sync_account_graph(session, model)
 
 
-def purge_account_graph(session: Session, account_id: int) -> None:
-    session.exec(delete(AccountUsageSnapshotModel).where(AccountUsageSnapshotModel.account_id == account_id))
-    session.exec(delete(AccountCodexAuthModel).where(AccountCodexAuthModel.account_id == account_id))
-    session.exec(delete(AccountSecurityProfileModel).where(AccountSecurityProfileModel.account_id == account_id))
-    session.exec(delete(AccountSubscriptionModel).where(AccountSubscriptionModel.account_id == account_id))
-    session.exec(delete(AccountStatusModel).where(AccountStatusModel.account_id == account_id))
-    session.exec(delete(AccountAuthCredentialModel).where(AccountAuthCredentialModel.account_id == account_id))
-    session.exec(delete(ProviderResourceModel).where(ProviderResourceModel.account_id == account_id))
-    session.exec(delete(ProviderAccountModel).where(ProviderAccountModel.account_id == account_id))
+def purge_account_graphs(session: Session, account_ids: list[int]) -> None:
+    # Older databases may lack ON DELETE CASCADE on these tables.
+    for model in (
+        AccountUsageSnapshotModel, AccountCodexAuthModel, AccountSecurityProfileModel,
+        AccountSubscriptionModel, AccountStatusModel, AccountAuthCredentialModel,
+        ProviderResourceModel, ProviderAccountModel,
+    ):
+        session.exec(delete(model).where(model.account_id.in_(account_ids)))
 
 
 def _remote_account_id(model: AccountModel, graph: dict[str, Any]) -> str:

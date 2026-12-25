@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from core.api_mailbox import ApiMailboxPool, ApiMailboxPoolEmptyError
@@ -13,6 +14,7 @@ from core.mailbox_store import (
     MAILBOX_ADDRESSES_FILE,
     MailboxStore,
 )
+from infrastructure.mailbox_pages import SUMMARY_FIELDS, mailbox_page
 from infrastructure.provider_settings_repository import ProviderSettingsRepository
 
 
@@ -84,34 +86,46 @@ def get_mailboxes():
 
 
 @router.get("/resources")
-def list_mailbox_resources(summary: bool = False):
-    items = _store().list_resources()
-    if summary:
-        fields = (
-            "id", "mailbox_account_id", "mailbox_address_id", "address", "address_type", "provider",
-            "parent_email", "login_account", "status", "chatgpt_account_id", "chatgpt_account_email",
-            "created_at", "updated_at", "allocation_id",
-        )
-        items = [{key: item.get(key) for key in fields} for item in items]
+def list_mailbox_resources(
+    summary: bool = False,
+    page: Annotated[int | None, Query(ge=1, le=2**31 - 1)] = None,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 50,
+    status: str = "all",
+    provider: str = "all",
+    search: str = "",
+    select_all: bool = False,
+):
+    store = _store()
     config = ProviderSettingsRepository().resolve_runtime_settings("mailbox", "api_mailbox")
     try:
         entries, available = ApiMailboxPool.from_config(config).inventory()
+        pool_keys = {entry.key for entry in entries}
+        pool = {"total": len(entries), "allocatable": len(available)}
     except ApiMailboxPoolEmptyError:
-        entries, available = [], set()
+        pool_keys = set()
+        pool = {"total": 0, "allocatable": 0}
     except (OSError, ValueError, RuntimeError):
-        return {
-            "items": items, "paths": _paths(),
-            "api_mailbox_pool": {"error": "读取 API 邮箱池失败，请检查邮箱服务的池配置。"},
-        }
+        pool_keys = None
+        pool = {"error": "读取 API 邮箱池失败，请检查邮箱服务的池配置。"}
 
-    pool_keys = {entry.key for entry in entries}
-    for item in items:
-        if item.get("provider") == "api_mailbox":
-            item["in_api_pool"] = str(item.get("address") or "").strip().lower() in pool_keys
-    return {
-        "items": items, "paths": _paths(),
-        "api_mailbox_pool": {"total": len(entries), "allocatable": len(available)},
-    }
+    if page is not None:
+        result = mailbox_page(
+            store, status=status, provider=provider, search=search, pool_keys=pool_keys,
+            offset=(page - 1) * page_size, limit=None if select_all else page_size,
+        )
+    else:
+        # Preserve the unpaged API for existing callers, including archived rows.
+        items = store.list_resources()
+        if summary:
+            items = [{key: item.get(key) for key in SUMMARY_FIELDS} for item in items]
+        result = {"items": items}
+    if pool_keys is not None:
+        for item in result["items"]:
+            if item.get("provider") == "api_mailbox":
+                item["in_api_pool"] = str(item.get("address") or "").strip().lower() in pool_keys
+    payload = {**result, "paths": _paths(), "api_mailbox_pool": pool}
+    # Encode large explicit selections in this worker, not on the event loop.
+    return JSONResponse(payload) if page is not None else payload
 
 
 @router.get("/resources/{address_id}")
