@@ -24,6 +24,11 @@ DEFAULT_PROXY_PROBE_URLS = (
     "https://api64.ipify.org?format=json",
 )
 
+# OpenAI 不支持的服务地区（ISO 3166-1 alpha-2）。
+UNSUPPORTED_OPENAI_REGIONS = frozenset(
+    {"CN", "HK", "RU", "BY", "IR", "KP", "SY", "CU"}
+)
+
 
 class ProxyAcquireError(RuntimeError):
     """Raised when proxy-service mode cannot obtain a usable lease."""
@@ -38,6 +43,7 @@ class ProxyProbeResult:
     exit_ip: str
     latency_ms: int
     endpoint: str
+    country: str = ""
 
 
 @dataclass(frozen=True)
@@ -95,6 +101,25 @@ class WorkerProxyPolicy:
         return cls.from_config(config)
 
 
+def _extract_country(response: requests.Response) -> str:
+    text = str(response.text or "")
+    for line in text.splitlines():
+        if line.startswith("loc="):
+            value = line.split("=", 1)[1].strip().upper()
+            if len(value) == 2 and value.isalpha():
+                return value
+    try:
+        data = response.json()
+        if isinstance(data, dict):
+            for key in ("countryCode", "country_code", "country"):
+                value = str(data.get(key) or "").strip().upper()
+                if len(value) == 2 and value.isalpha():
+                    return value
+    except (ValueError, TypeError):
+        pass
+    return ""
+
+
 def _extract_exit_ip(response: requests.Response) -> str:
     text = str(response.text or "").strip()
     candidates: list[str] = []
@@ -136,11 +161,17 @@ def probe_proxy(proxy_url: str, *, policy: WorkerProxyPolicy | None = None) -> P
             response.raise_for_status()
             latency_ms = max(int(round((time.perf_counter() - started) * 1000)), 0)
             exit_ip = _extract_exit_ip(response)
+            country = _extract_country(response)
             if policy.preflight_max_latency_ms > 0 and latency_ms > policy.preflight_max_latency_ms:
                 raise ProxyProbeError(
                     f"延迟 {latency_ms}ms 超过上限 {policy.preflight_max_latency_ms}ms"
                 )
-            return ProxyProbeResult(exit_ip=exit_ip, latency_ms=latency_ms, endpoint=endpoint)
+            return ProxyProbeResult(
+                exit_ip=exit_ip,
+                latency_ms=latency_ms,
+                endpoint=endpoint,
+                country=country,
+            )
         except Exception as exc:
             error_type = type(exc).__name__
             safe_message = str(exc or "")
@@ -276,22 +307,31 @@ class WorkerProxyManager:
                                 self._active.discard(key)
                         last_reason = f"代理预检失败 {key}: {exc}"
                     else:
-                        if probe is not None and callable(log_fn):
-                            log_fn(
-                                f"代理预检成功: 节点={key}，出口={probe.exit_ip}，"
-                                f"延迟={probe.latency_ms}ms"
+                        if probe is not None and probe.country in UNSUPPORTED_OPENAI_REGIONS:
+                            if key:
+                                with self._lock:
+                                    self._active.discard(key)
+                            last_reason = (
+                                f"代理出口地区不受支持 {probe.country} ({probe.exit_ip})"
                             )
-                        from core.proxy_chain import chain_proxy_url
+                            probe = None
+                        else:
+                            if probe is not None and callable(log_fn):
+                                log_fn(
+                                    f"代理预检成功: 节点={key}，出口={probe.exit_ip}，"
+                                    f"延迟={probe.latency_ms}ms"
+                                )
+                            from core.proxy_chain import chain_proxy_url
 
-                        effective_proxy = chain_proxy_url(proxy) or proxy
-                        return ProxyLease(
-                            self,
-                            effective_proxy,
-                            key,
-                            scope_id,
-                            probe,
-                            upstream_url=proxy,
-                        )
+                            effective_proxy = chain_proxy_url(proxy) or proxy
+                            return ProxyLease(
+                                self,
+                                effective_proxy,
+                                key,
+                                scope_id,
+                                probe,
+                                upstream_url=proxy,
+                            )
             if duplicate:
                 last_reason = f"提取到重复代理节点 {key}"
             if callable(log_fn):

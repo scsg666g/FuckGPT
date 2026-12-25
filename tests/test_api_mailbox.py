@@ -321,6 +321,59 @@ def test_api_mailbox_legacy_used_ledger_no_longer_decides_availability(tmp_path)
     assert json.loads(state_file.read_text(encoding="utf-8"))["used"]
 
 
+def test_api_mailbox_detects_revoked_mailbox_payload():
+    class RevokedSession:
+        def __init__(self):
+            self.calls = 0
+
+        def get(self, *_args, **_kwargs):
+            self.calls += 1
+            response = FakeResponse(
+                {
+                    "code": "invalid_access",
+                    "message": "邮箱不存在或已撤销",
+                    "retryable": False,
+                    "success": False,
+                }
+            )
+            response.status_code = 200
+            return response
+
+    session = RevokedSession()
+    mailbox = ApiMailboxPool(
+        pool_text="revoked@example.com----https://mail.example/code",
+        session=session,
+    )
+    account = mailbox.get_email()
+
+    with pytest.raises(RuntimeError, match="API 邮箱不可用") as exc_info:
+        mailbox.get_current_ids(account)
+    assert getattr(exc_info.value, "mailbox_invalid", False) is True
+
+    with pytest.raises(RuntimeError, match="API 邮箱不可用"):
+        mailbox.wait_for_code(account, timeout=1, before_ids=set())
+
+
+def test_api_mailbox_does_not_allocate_plus_alias_of_allocated_parent():
+    lifecycle = MailboxAllocationLifecycle()
+    parent_row = "parent@example.com----https://mail.example/code"
+    alias_row = "parent+alias@example.com----https://mail.example/alias"
+    other_row = "other@example.com----https://mail.example/other"
+    lifecycle.allocate(
+        mailbox_account=ApiMailboxPool(pool_text=parent_row).get_email(),
+        provider="api_mailbox",
+        platform="chatgpt",
+        attempt_id="parent-held",
+    )
+    pool = ApiMailboxPool(pool_text="\n".join([parent_row, alias_row, other_row]))
+
+    assert pool.peek_email() == "other@example.com"
+
+    only_related = ApiMailboxPool(pool_text="\n".join([parent_row, alias_row]))
+    with pytest.raises(RuntimeError, match="当前可分配 0"):
+        only_related.get_email()
+
+
 def test_resource_page_and_allocator_use_the_same_api_pool_availability(client, tmp_path):
     lifecycle = MailboxAllocationLifecycle()
     held_row = "held@example.com----https://mail.example/code?key=private-key"

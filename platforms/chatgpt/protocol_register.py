@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import base64
 import json
+import contextlib
 import random
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta
@@ -15,6 +17,8 @@ from typing import Callable
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 from curl_cffi import requests
+
+from core.camoufox_prefs import LEAN_CAMOUFOX_PREFS
 
 from .constants import (
     CHATGPT_APP,
@@ -194,6 +198,36 @@ class _SentinelTokenGenerator:
         )
 
 
+_MAX_OTP_FLOW_CONCURRENCY = 3
+_OTP_FLOW_SEMAPHORE = threading.BoundedSemaphore(_MAX_OTP_FLOW_CONCURRENCY)
+_OTP_TRIGGER_LOCK = threading.Lock()
+_OTP_LAST_TRIGGER_AT = 0.0
+_OTP_TRIGGER_MIN_INTERVAL_SECONDS = 1.5
+
+
+@contextlib.contextmanager
+def _otp_flow_slot(cancel_check):
+    acquired = False
+    while not acquired:
+        if callable(cancel_check) and cancel_check():
+            raise RuntimeError("任务已取消")
+        acquired = _OTP_FLOW_SEMAPHORE.acquire(timeout=0.5)
+    try:
+        yield
+    finally:
+        _OTP_FLOW_SEMAPHORE.release()
+
+
+def _pace_otp_trigger() -> None:
+    global _OTP_LAST_TRIGGER_AT
+    with _OTP_TRIGGER_LOCK:
+        now = time.time()
+        wait_seconds = _OTP_TRIGGER_MIN_INTERVAL_SECONDS - (now - _OTP_LAST_TRIGGER_AT)
+        if wait_seconds > 0:
+            time.sleep(wait_seconds)
+        _OTP_LAST_TRIGGER_AT = time.time()
+
+
 def _transient_auth_error(message: str) -> RuntimeError:
     error = RuntimeError(message)
     setattr(error, "mailbox_transient", True)
@@ -266,6 +300,7 @@ class _SentinelBrowserRuntime:
             "locale": "en-US",
             "block_webrtc": True,
             "exclude_addons": [DefaultAddons.UBO],
+            "firefox_user_prefs": dict(LEAN_CAMOUFOX_PREFS),
         }
         if proxy:
             parsed_proxy = urlparse(proxy)
@@ -419,7 +454,23 @@ class _SentinelBrowserRuntime:
             or "checking your browser" in text
         )
 
-    def _wait_leave_authorize(self, timeout: float) -> tuple[str, bool]:
+    @staticmethod
+    def _authorize_url_ready(url: str) -> bool:
+        text = str(url or "").strip()
+        if not text:
+            return False
+        if "auth_page=" in text.lower():
+            return True
+        path = urlparse(text).path.lower()
+        return path.startswith("/create-account/password") or path.startswith("/about-you")
+
+    def _wait_leave_authorize(self, timeout: float) -> tuple[str, str]:
+        """Wait until the authorize flow reaches an actionable auth page.
+
+        Returns (url, state): ready / authorize_page / challenge / intermediate.
+        A bare `/email-verification` without `auth_page` is an intermediate
+        state; using it for the password step previously caused invalid_auth_step.
+        """
         deadline = time.time() + timeout
         while time.time() < deadline:
             try:
@@ -427,19 +478,24 @@ class _SentinelBrowserRuntime:
             except Exception:
                 current = ""
             if current and "/oauth/authorize" not in current:
-                return current, False
+                if self._authorize_url_ready(current):
+                    return current, "ready"
             time.sleep(0.5)
         try:
             current = str(self._page.url or "")
         except Exception:
             current = ""
-        return current, self._is_cloudflare_challenge()
+        if self._is_cloudflare_challenge():
+            return current, "challenge"
+        if current and "/oauth/authorize" not in current:
+            return current, "intermediate"
+        return current, "authorize_page"
 
     def _authorize_signup(self, authorize_url: str) -> str:
         from .browser_register import _goto_with_retry
 
         final_url = ""
-        challenge = False
+        last_state = "failed"
         navigated = False
         for attempt in range(1, 3):
             navigated = False
@@ -448,31 +504,47 @@ class _SentinelBrowserRuntime:
                     self._page,
                     authorize_url,
                     wait_until="domcontentloaded",
-                    timeout=30_000,
+                    timeout=20_000,
+                    attempts=1,
                     log=self._log,
                 )
                 navigated = True
             except Exception as exc:
-                self._log(f"Authorize 访问失败 ({attempt}/2): {exc}")
+                self._log(f"Authorize 访问超时/失败 ({attempt}/2): {str(exc)[:140]}")
+                try:
+                    current = str(self._page.url or "")
+                except Exception:
+                    current = ""
+                # page.goto 可能因 Cloudflare 挑战慢而超时，但页面其实已开始跳转。
+                navigated = bool(current and "/oauth/authorize" in current)
             if navigated:
-                final_url, challenge = self._wait_leave_authorize(30.0)
-                if final_url and "/oauth/authorize" not in final_url:
+                final_url, last_state = self._wait_leave_authorize(30.0)
+                if last_state == "ready":
                     self._log(f"Authorize -> {final_url[:120]}")
                     return final_url
-                if not challenge:
+                if last_state == "authorize_page":
                     # 授权页已正常加载但未跳转；保留原有行为继续后续步骤。
                     final_url = str(final_url or getattr(self._page, "url", "") or "").strip()
                     self._log(f"Authorize -> {final_url[:120]}")
                     return final_url
-                self._log(
-                    f"Authorize 仍停留在 Cloudflare 挑战页 ({attempt}/2)，重新加载授权页..."
-                )
+                if last_state == "challenge":
+                    self._log(
+                        f"Authorize 仍停留在 Cloudflare 挑战页 ({attempt}/2)，重新加载授权页..."
+                    )
+                else:
+                    self._log(
+                        f"Authorize 停留在中间页面（缺少 auth_page）({attempt}/2)，重新加载授权页..."
+                    )
             elif attempt < 2:
                 time.sleep(1.0)
         self._log(f"Authorize -> {str(final_url or '')[:120]}")
         if not navigated:
             raise _transient_auth_error(
                 "OpenAI 授权页访问失败（授权会话未建立，未提交密码/验证码）"
+            )
+        if last_state == "intermediate":
+            raise _transient_auth_error(
+                "OpenAI 授权页未返回 auth_page 会话（未提交密码/验证码）"
             )
         raise _transient_auth_error(
             "OpenAI 授权页 Cloudflare 验证超时（授权会话未建立，未提交密码/验证码）"
@@ -511,13 +583,17 @@ class _SentinelBrowserRuntime:
             if attempt < 3:
                 time.sleep(1.0 * attempt)
         if not csrf_token:
-            raise RuntimeError("连续 3 次获取 CSRF token 失败")
+            raise _transient_auth_error(
+                "连续 3 次获取 CSRF token 失败（未提交密码/验证码）"
+            )
         self._log("已获取 CSRF token")
 
         self._log(f"提交邮箱: {email}")
         authorize_url = _start_browser_signin(self._page, email, self._device_id, csrf_token)
         if not authorize_url:
-            raise RuntimeError("提交邮箱失败，未获取 authorize URL")
+            raise _transient_auth_error(
+                "提交邮箱失败，未获取 authorize URL（未提交密码/验证码）"
+            )
 
         final_url = self._authorize_signup(authorize_url)
         self.export_cookies()
@@ -570,7 +646,24 @@ class _SentinelBrowserRuntime:
         from .browser_protocol_register import _browser_sentinel_headers
 
         self._ensure_auth_page()
-        return _browser_sentinel_headers(self._page, flow, self._log)
+        last_error: Exception | None = None
+        for attempt in range(1, 4):
+            try:
+                return _browser_sentinel_headers(self._page, flow, self._log)
+            except Exception as exc:
+                text = str(exc)
+                last_error = exc
+                if not any(
+                    marker in text
+                    for marker in ("缺少字段", "未返回 token", "不是 JSON")
+                ):
+                    raise
+                if attempt < 3:
+                    self._log(
+                        f"Sentinel token 生成不完整，重试 ({attempt}/3): {text[:120]}"
+                    )
+                    time.sleep(0.8 * attempt)
+        raise last_error or RuntimeError("Sentinel token 生成失败")
 
     def sync_cookies_from_session(self) -> None:
         """Copy the curl session cookies into the browser context."""
@@ -1015,7 +1108,15 @@ class ChatGPTProtocolRegister:
             raise RuntimeError(f"设置 ChatGPT 密码失败: {_response_error(response, payload)}")
         return payload
 
-    def _create_account(self, name: str, birthdate: str, referer: str = "") -> dict:
+    def _create_account(
+        self,
+        name: str,
+        birthdate: str,
+        referer: str = "",
+        *,
+        refresh_url: str = "",
+        refresh_referer: str = "",
+    ) -> dict:
         last_error = ""
         for attempt in range(3):
             self._check_cancelled()
@@ -1037,10 +1138,38 @@ class ChatGPTProtocolRegister:
             if getattr(response, "status_code", 0) < 400 and not payload.get("error"):
                 return payload
             last_error = _response_error(response, payload)
-            if "registration_disallowed" not in last_error or attempt >= 2:
+            if attempt >= 2:
                 break
-            self.log(f"创建账号被临时拒绝，正在重试 ({attempt + 1}/3)...")
-            time.sleep(2)
+            lowered = last_error.lower()
+            if "registration_disallowed" in lowered:
+                self.log(f"创建账号被临时拒绝，正在重试 ({attempt + 1}/3)...")
+                time.sleep(2)
+                continue
+            if "invalid_auth_step" in lowered and refresh_url:
+                # OTP 校验后会话步骤偶发不同步；刷新资料页重新绑定
+                # auth_page 后再提交一次，避免直接废弃已完成验证的邮箱。
+                self.log(
+                    f"创建账号会话步骤失效，刷新资料页后重试 ({attempt + 1}/3)..."
+                )
+                try:
+                    extra_headers = {
+                        "referer": refresh_referer
+                        or self._auth_page_url
+                        or f"{OPENAI_AUTH}/email-verification",
+                        "user-agent": self.user_agent,
+                    }
+                    refreshed = self.session.get(
+                        refresh_url,
+                        headers=extra_headers,
+                        allow_redirects=True,
+                    )
+                    referer = self._remember_auth_url(refreshed, refresh_url)
+                    self._sync_device_id()
+                except Exception as exc:
+                    self.log(f"刷新资料页失败: {str(exc)[:120]}")
+                time.sleep(1)
+                continue
+            break
         raise RuntimeError(f"创建 ChatGPT 账号失败: {last_error}")
 
     def _session_result(
@@ -1123,16 +1252,21 @@ class ChatGPTProtocolRegister:
         try:
             browser_runtime = self._browser_runtime()
             authorize_url = self._initialize_signup(email, browser_runtime)
-            otp_page_url = self._prepare_password_registration(email, password, authorize_url)
-            self.log("ChatGPT 登录密码设置成功，验证码已触发")
-            self.log("等待 Outlook 验证码...")
-            code = str(self.otp_callback() or "").strip()
-            if not code:
-                raise RuntimeError("未收到 Outlook 验证码")
-            validation = self._validate_otp(code, otp_page_url)
-            self.log("邮箱验证码校验通过")
+            with _otp_flow_slot(self.cancel_check):
+                _pace_otp_trigger()
+                otp_page_url = self._prepare_password_registration(email, password, authorize_url)
+                self.log("ChatGPT 登录密码设置成功，验证码已触发")
+                self.log("等待 Outlook 验证码...")
+                code = str(self.otp_callback() or "").strip()
+                if not code:
+                    raise RuntimeError("未收到 Outlook 验证码")
+                validation = self._validate_otp(code, otp_page_url)
+                self.log("邮箱验证码校验通过")
             continue_url = str(validation.get("continue_url") or "/about-you").strip()
-            about_url = urljoin(OPENAI_AUTH, continue_url)
+            about_url = self._auth_scoped_url(
+                otp_page_url or self._auth_page_url,
+                continue_url,
+            )
             about_response = self.session.get(
                 about_url,
                 headers={
@@ -1147,7 +1281,13 @@ class ChatGPTProtocolRegister:
                 )
             about_final_url = self._remember_auth_url(about_response, about_url)
             name, birthdate = _random_profile()
-            created = self._create_account(name, birthdate, about_final_url)
+            created = self._create_account(
+                name,
+                birthdate,
+                about_final_url,
+                refresh_url=about_url,
+                refresh_referer=otp_page_url,
+            )
             self.log("ChatGPT 账号资料创建成功")
             callback_url = str(created.get("continue_url") or "").strip()
             resolved_callback = urljoin(OPENAI_AUTH, callback_url) if callback_url else ""

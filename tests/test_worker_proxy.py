@@ -150,6 +150,36 @@ def test_probe_proxy_reads_cloudflare_exit_and_latency(monkeypatch):
 
     assert result.exit_ip == "203.0.113.10"
     assert result.latency_ms == 250
+    assert result.country == "JP"
+
+
+def test_manager_skips_unsupported_openai_region_exits(monkeypatch):
+    manager = WorkerProxyManager()
+    monkeypatch.setattr(manager, "_provider_key", lambda: "api_extract")
+    values = iter(["http://1.2.3.4:1001", "http://5.6.7.8:1002"])
+    probes = {
+        "1.2.3.4": ProxyProbeResult(
+            exit_ip="34.143.209.160",
+            latency_ms=300,
+            endpoint="https://www.cloudflare.com/cdn-cgi/trace",
+            country="HK",
+        ),
+        "5.6.7.8": ProxyProbeResult(
+            exit_ip="203.0.113.20",
+            latency_ms=320,
+            endpoint="https://www.cloudflare.com/cdn-cgi/trace",
+            country="US",
+        ),
+    }
+    monkeypatch.setattr("core.worker_proxy.probe_proxy", lambda p, *, policy: probes["1.2.3.4" if "1.2.3.4" in p else "5.6.7.8"])
+    logs = []
+    policy = WorkerProxyPolicy(acquire_max_attempts=2, acquire_retry_delay=0, preflight_enabled=True)
+
+    lease = manager.acquire(scope_id="task-1", getter=lambda: next(values), policy=policy, log_fn=logs.append)
+
+    assert lease.url == "http://5.6.7.8:1002"
+    assert any("代理出口地区不受支持 HK" in message for message in logs)
+    lease.release()
 
 
 def test_probe_proxy_rejects_slow_node(monkeypatch):

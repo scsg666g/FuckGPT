@@ -353,6 +353,86 @@ def test_register_failure_logs_reason_and_actionable_hint(monkeypatch):
     assert "提示：" in logger.finished[1]
 
 
+def test_session_failure_after_account_created_has_actionable_hint():
+    hint = tasks_module._registration_failure_hint(
+        "注册完成但获取 ChatGPT session 失败: <html>Unable to load site</html>"
+    )
+    assert "session 未取回" in hint
+    assert "已标记待复核" in hint
+
+
+def test_invalid_auth_step_marks_mailbox_pending_review_immediately(monkeypatch):
+    calls = {"n": 0}
+    release_calls = []
+
+    class FakeIdentity:
+        email = "broken@example.com"
+        metadata = {"mailbox_allocation_id": "mba_broken"}
+
+    class FakePlatform:
+        _last_identity = FakeIdentity()
+
+        def register(self, email=None, password=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError(
+                    "设置 ChatGPT 密码失败: invalid_auth_step: Invalid authorization step."
+                )
+            return Account(
+                platform="chatgpt",
+                email="next@example.com",
+                password="Secret123!",
+                extra={"access_token": "access-token"},
+            )
+
+    def fake_release(self, allocation_id, *, outcome, reason="", **kwargs):
+        release_calls.append(
+            {
+                "allocation_id": allocation_id,
+                "outcome": outcome,
+                "reason": reason,
+                **kwargs,
+            }
+        )
+        return True
+
+    monkeypatch.setattr(tasks_module, "get", lambda platform_name: object)
+    monkeypatch.setattr(
+        tasks_module,
+        "_build_platform_instance",
+        lambda *args, **kwargs: FakePlatform(),
+    )
+    monkeypatch.setattr(
+        tasks_module,
+        "save_account",
+        lambda account, **kwargs: type("SavedAccount", (), {"id": 10})(),
+    )
+    monkeypatch.setattr("core.base_mailbox.create_mailbox", lambda *args, **kwargs: object())
+    monkeypatch.setattr(
+        "core.mailbox_lifecycle.MailboxAllocationLifecycle.release",
+        fake_release,
+    )
+
+    logger = _FakeLogger()
+    tasks_module._execute_register_task(
+        {
+            "platform": "chatgpt",
+            "count": 1,
+            "concurrency": 1,
+            "extra": {"identity_provider": "mailbox", "mail_provider": "api_mailbox"},
+        },
+        logger,
+    )
+
+    assert logger.finished[0] == tasks_module.TASK_STATUS_SUCCEEDED
+    assert calls["n"] == 2
+    assert release_calls[0]["retry_limit"] == 1
+    assert release_calls[0]["cooldown_seconds"] == 0
+    joined = "\n".join(str(event[1]) for event in logger.events)
+    assert "已进入待复核并切换下一个邮箱后继续" in joined
+    assert "已直接标记待复核" in joined
+
+
 def test_transient_authorization_failure_preserves_mailbox_and_retries(monkeypatch):
     calls = {"n": 0}
     release_calls = []
@@ -1055,11 +1135,12 @@ def test_register_task_failure_releases_canonical_mailbox_allocation(monkeypatch
     )
     monkeypatch.setattr("core.base_mailbox.create_mailbox", lambda *args, **kwargs: object())
 
-    def fake_release(self, allocation_id, *, outcome, reason=""):
+    def fake_release(self, allocation_id, *, outcome, reason="", **kwargs):
         captured.update(
             allocation_id=allocation_id,
             outcome=outcome,
             reason=reason,
+            **kwargs,
         )
         return True
 
@@ -1077,11 +1158,14 @@ def test_register_task_failure_releases_canonical_mailbox_allocation(monkeypatch
         logger,
     )
 
-    assert captured == {
+    expected = {
         "allocation_id": "mba_failure",
         "outcome": outcome,
         "reason": timeout_reason if outcome == "code_timeout" else "registration failed",
     }
+    if outcome == "code_timeout":
+        expected.update(retry_limit=1, cooldown_seconds=0)
+    assert captured == expected
 
 
 def test_register_api_allows_protocol_with_global_mailbox_provider(client, monkeypatch):

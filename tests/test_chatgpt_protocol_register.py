@@ -1667,6 +1667,61 @@ def test_protocol_session_result_falls_back_to_curl_when_browser_returns_html():
     assert any("回退协议请求" in message for message in logs)
 
 
+def test_create_account_refreshes_about_page_and_retries_invalid_auth_step():
+    class _Cookies:
+        def get(self, _key):
+            return None
+
+    class _Session:
+        def __init__(self):
+            self.cookies = _Cookies()
+            self.gets = []
+            self.posts = 0
+
+        def get(self, url, **_kwargs):
+            self.gets.append(url)
+            return _FakeResponse(payload={})
+
+        def post(self, url, **_kwargs):
+            self.posts += 1
+            if self.posts == 1:
+                return _FakeResponse(
+                    payload={
+                        "error": "invalid_auth_step: Invalid authorization step."
+                    },
+                    status_code=400,
+                )
+            return _FakeResponse(
+                payload={
+                    "continue_url": "https://chatgpt.com/api/auth/callback/openai?code=ok"
+                }
+            )
+
+    session = _Session()
+    worker = ChatGPTProtocolRegister(
+        session=session,
+        sentinel_runtime=False,
+        otp_callback=lambda: "",
+    )
+    worker.sentinel = types.SimpleNamespace(
+        build_headers=lambda device_id, flow: {"openai-sentinel-token": "token"}
+    )
+    about_url = "https://auth.openai.com/about-you?auth_page=abc"
+    otp_url = "https://auth.openai.com/email-verification?auth_page=abc"
+
+    result = worker._create_account(
+        "Test Name",
+        "2000-01-01",
+        about_url,
+        refresh_url=about_url,
+        refresh_referer=otp_url,
+    )
+
+    assert result["continue_url"].endswith("/api/auth/callback/openai?code=ok")
+    assert session.posts == 2
+    assert session.gets == [about_url]
+
+
 def test_sentinel_headers_delegate_to_browser_runtime_official_sdk():
     class _FakeRuntime:
         def __init__(self):
@@ -1768,6 +1823,8 @@ def test_sentinel_runtime_uses_camoufox_and_seeds_device_cookie(monkeypatch):
     assert _Camoufox.options["headless"] is True
     assert _Camoufox.options["block_webrtc"] is True
     assert _Camoufox.options["geoip"] is True
+    assert _Camoufox.options["firefox_user_prefs"]["media.gmp-manager.updateEnabled"] is False
+    assert _Camoufox.options["firefox_user_prefs"]["browser.safebrowsing.update.enabled"] is False
     assert _Camoufox.options["proxy"] == {
         "server": "http://127.0.0.1:8080",
         "username": "name",
@@ -1806,8 +1863,8 @@ def test_authorize_signup_retries_cloudflare_challenge_in_same_browser(monkeypat
 
     logs = []
     results = [
-        ("https://auth.openai.com/oauth/authorize?x=1", True),
-        ("https://auth.openai.com/email-verification?auth_page=tok", False),
+        ("https://auth.openai.com/oauth/authorize?x=1", "challenge"),
+        ("https://auth.openai.com/email-verification?auth_page=tok", "ready"),
     ]
     calls = {"n": 0}
 
@@ -1842,7 +1899,7 @@ def test_authorize_signup_raises_transient_error_when_cloudflare_stuck(monkeypat
     runtime = _SentinelBrowserRuntime.__new__(_SentinelBrowserRuntime)
     runtime._page = _Page()
     runtime._log = lambda _message: None
-    runtime._wait_leave_authorize = lambda _timeout: (str(runtime._page.url), True)
+    runtime._wait_leave_authorize = lambda _timeout: (str(runtime._page.url), "challenge")
     monkeypatch.setattr(browser_register, "_goto_with_retry", lambda *_a, **_k: None)
 
     with pytest.raises(RuntimeError) as exc_info:
@@ -1852,6 +1909,75 @@ def test_authorize_signup_raises_transient_error_when_cloudflare_stuck(monkeypat
     assert getattr(error, "mailbox_transient", False) is True
     assert "未提交密码/验证码" in str(error)
     assert "Cloudflare" in str(error)
+
+
+def test_authorize_signup_rejects_bare_email_verification_without_auth_page(monkeypatch):
+    from platforms.chatgpt import browser_register
+
+    bare_url = "https://auth.openai.com/email-verification"
+
+    class _Page:
+        url = bare_url
+
+    runtime = _SentinelBrowserRuntime.__new__(_SentinelBrowserRuntime)
+    runtime._page = _Page()
+    runtime._log = lambda _message: None
+    runtime._wait_leave_authorize = lambda _timeout: (bare_url, "intermediate")
+    monkeypatch.setattr(browser_register, "_goto_with_retry", lambda *_a, **_k: None)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        runtime._authorize_signup("https://auth.openai.com/oauth/authorize?x=1")
+
+    error = exc_info.value
+    assert getattr(error, "mailbox_transient", False) is True
+    assert "auth_page" in str(error)
+    assert "未提交密码/验证码" in str(error)
+
+
+def test_authorize_url_ready_requires_auth_page_or_password_entry():
+    assert _SentinelBrowserRuntime._authorize_url_ready(
+        "https://auth.openai.com/email-verification?auth_page=abc"
+    )
+    assert _SentinelBrowserRuntime._authorize_url_ready(
+        "https://auth.openai.com/create-account/password?auth_page=abc"
+    )
+    assert _SentinelBrowserRuntime._authorize_url_ready(
+        "https://auth.openai.com/about-you"
+    )
+    assert not _SentinelBrowserRuntime._authorize_url_ready(
+        "https://auth.openai.com/email-verification"
+    )
+    assert not _SentinelBrowserRuntime._authorize_url_ready(
+        "https://auth.openai.com/oauth/authorize?x=1"
+    )
+
+
+def test_sentinel_token_headers_retries_incomplete_token(monkeypatch):
+    class _Page:
+        url = "https://auth.openai.com/email-verification?auth_page=abc"
+
+    runtime = _SentinelBrowserRuntime.__new__(_SentinelBrowserRuntime)
+    runtime._page = _Page()
+    runtime._log = lambda _message: None
+    runtime._ensure_auth_page = lambda: None
+    calls = {"n": 0}
+
+    def fake_browser_headers(page, flow, log):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise RuntimeError("Browser Protocol Sentinel token 缺少字段: c")
+        return {"openai-sentinel-token": "official-token"}
+
+    monkeypatch.setattr(
+        "platforms.chatgpt.browser_protocol_register._browser_sentinel_headers",
+        fake_browser_headers,
+    )
+    monkeypatch.setattr("platforms.chatgpt.protocol_register.time.sleep", lambda _s: None)
+
+    headers = runtime.token_headers("oauth_create_account")
+
+    assert calls["n"] == 3
+    assert headers == {"openai-sentinel-token": "official-token"}
 
 
 def test_is_cloudflare_challenge_detects_just_a_moment_page():

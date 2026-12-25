@@ -71,16 +71,33 @@ def _registration_failure_hint(reason: str) -> str:
             "提示：OpenAI 风控临时拒绝创建账号，程序会自动更换 Sentinel 证明重试；"
             "多次失败会进入待复核，可尝试更换代理出口或稍后再试。"
         )
-    if "授权页" in text and (
-        "cloudflare" in lowered or "超时" in text or "未建立" in text or "访问失败" in text
-    ):
+    if "api 邮箱不可用" in lowered or "invalid_access" in lowered or "已撤销" in text:
         return (
-            "提示：OpenAI 授权页 Cloudflare 验证超时（代理/网络临时问题），"
+            "提示：该邮箱已被邮箱服务商撤销/失效，已在启动注册前标记待复核并跳过，"
+            "请更换邮箱。"
+        )
+    if "获取 chatgpt session 失败" in lowered or "unable to load site" in lowered:
+        return (
+            "提示：账号资料已创建，但当前代理出口被 ChatGPT 站点限制/拦截，session 未取回；"
+            "该邮箱已完成注册无法再次用于新注册，已标记待复核，请更换代理出口或手动登录处理。"
+        )
+    if "授权页" in text or "未提交密码/验证码" in text or "csrf" in lowered:
+        if "cloudflare" in lowered or "超时" in text or "访问失败" in text or "csrf" in lowered:
+            return (
+                "提示：OpenAI 授权初始化失败（代理/网络临时问题），"
+                "本次未提交密码/验证码，邮箱未被消耗，可直接重试或更换代理出口。"
+            )
+        return (
+            "提示：OpenAI 授权页未返回 auth_page 会话（临时问题），"
             "本次未提交密码/验证码，邮箱未被消耗，可直接重试或更换代理出口。"
         )
+    if "invalid_auth_step" in lowered:
+        return (
+            "提示：该邮箱此前已提交过密码/验证码，无法再次发起新注册；"
+            "已直接标记待复核，请更换邮箱。"
+        )
     if (
-        "invalid_auth_step" in lowered
-        or "invalid_state" in lowered
+        "invalid_state" in lowered
         or "sign-in session is no longer valid" in lowered
         or "session is no longer valid" in lowered
     ):
@@ -1994,6 +2011,8 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                 round_existing = False
                 round_identity = None
                 transient_mailbox = False
+                round_invalid_auth_step = False
+                round_mailbox_invalid = False
                 round_count_failure = True
                 released_allocation = ""
                 proxy_attempt = 1
@@ -2034,6 +2053,13 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                         round_identity = getattr(platform, "_last_identity", None)
                         round_existing = bool(getattr(exc, "preserve_mailbox", False))
                         transient_mailbox = bool(getattr(exc, "mailbox_transient", False))
+                        round_mailbox_invalid = bool(
+                            getattr(exc, "mailbox_invalid", False)
+                        ) or "api 邮箱不可用" in round_failure.lower()
+                        round_invalid_auth_step = (
+                            "invalid_auth_step" in round_failure.lower()
+                            or "获取 chatgpt session 失败" in round_failure.lower()
+                        )
                         retryable_network = (
                             platform_proxy_mode == PROXY_MODE_PROXY_SERVICE
                             and proxy_attempt < attempts
@@ -2049,11 +2075,16 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                                     reason=round_failure or "检测到已有账号但登录认证未完成",
                                 )
                             elif review_mailbox_timeout and getattr(platform, "mailbox_code_timeout", ""):
+                                # 密码已提交后 OTP 超时，邮箱无法重新发起注册；
+                                # 直接进入待复核，避免冷却后再次触发 invalid_auth_step。
                                 lifecycle.release(
                                     platform_allocation,
                                     outcome=ALLOCATION_CODE_TIMEOUT,
                                     reason=str(getattr(platform, "mailbox_code_timeout", "")),
+                                    retry_limit=1,
+                                    cooldown_seconds=0,
                                 )
+                                round_invalid_auth_step = True
                             elif retryable_network or transient_mailbox:
                                 # 代理网络异常/授权页临时超时属于可重试问题：
                                 # 不提交密码/验证码、不计邮箱失败次数、不冷却。
@@ -2070,11 +2101,23 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                                     cooldown_seconds=0,
                                 )
                             else:
-                                lifecycle.release(
-                                    platform_allocation,
-                                    outcome=ALLOCATION_FAILED,
-                                    reason=round_failure or "注册未成功",
-                                )
+                                if round_invalid_auth_step or round_mailbox_invalid:
+                                    # 已提交过密码/验证码、已创建账号但 session
+                                    # 未取回，或邮箱被服务商撤销：首次即进入待复核，
+                                    # 避免重复消耗流量。
+                                    lifecycle.release(
+                                        platform_allocation,
+                                        outcome=ALLOCATION_FAILED,
+                                        reason=round_failure or "invalid_auth_step",
+                                        retry_limit=1,
+                                        cooldown_seconds=0,
+                                    )
+                                else:
+                                    lifecycle.release(
+                                        platform_allocation,
+                                        outcome=ALLOCATION_FAILED,
+                                        reason=round_failure or "注册未成功",
+                                    )
                         allocation_id = ""
                         if not retryable_network:
                             platform = None
@@ -2122,7 +2165,11 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                     logger.log(
                         f"邮箱 {mailbox_label} 本次失败（原因: {failure_reason or '未知错误'}）"
                         + (f"；{failure_hint}" if failure_hint else "")
-                        + "，冷却结束或切换下一个邮箱后继续",
+                        + (
+                            "，已进入待复核并切换下一个邮箱后继续"
+                            if round_invalid_auth_step or round_mailbox_invalid
+                            else "，冷却结束或切换下一个邮箱后继续"
+                        ),
                         level="warning",
                     )
                 if not released_allocation and not round_existing:

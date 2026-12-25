@@ -118,7 +118,25 @@ class MailboxIdentityProvider(BaseIdentityProvider):
         except Exception as exc:
             from core.mailbox_lifecycle import ALLOCATION_FAILED, MailboxAllocationLifecycle
 
-            MailboxAllocationLifecycle().release(allocation.id, outcome=ALLOCATION_FAILED, reason=str(exc))
+            lifecycle = MailboxAllocationLifecycle()
+            if getattr(exc, "mailbox_invalid", False):
+                lifecycle.release(
+                    allocation.id,
+                    outcome=ALLOCATION_FAILED,
+                    reason=str(exc),
+                    retry_limit=1,
+                    cooldown_seconds=0,
+                )
+            elif getattr(exc, "mailbox_transient", False):
+                lifecycle.release(
+                    allocation.id,
+                    outcome=ALLOCATION_FAILED,
+                    reason=str(exc),
+                    count_failure=False,
+                    cooldown_seconds=0,
+                )
+            else:
+                lifecycle.release(allocation.id, outcome=ALLOCATION_FAILED, reason=str(exc))
             raise
         return IdentityMaterial(
             identity_provider=self.identity_provider,

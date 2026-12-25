@@ -312,11 +312,18 @@ class LocalMicrosoftMailboxPool(BaseMailbox):
         return None
 
     def _available_candidate(self) -> LocalMicrosoftMailboxCandidate:
-        from core.mailbox_lifecycle import MailboxAllocationLifecycle
+        from core.mailbox_lifecycle import MailboxAllocationLifecycle, alias_group_key
 
         candidates = self._candidates()
         lifecycle = MailboxAllocationLifecycle()
+        allocated_groups = {
+            alias_group_key(identifier)
+            for identifier in lifecycle.allocated_identifiers(provider_name="local_ms_pool")
+            if "@" in str(identifier or "")
+        }
         for candidate in candidates:
+            if allocated_groups and alias_group_key(candidate.email) in allocated_groups:
+                continue
             if lifecycle.is_available(
                 provider_name="local_ms_pool",
                 resource_identifier=candidate.key,

@@ -30,6 +30,15 @@ from core.db import (
 )
 
 
+def alias_group_key(identifier: str) -> str:
+    """Group plus-aliases that share the same underlying inbox."""
+    text = str(identifier or "").strip().lower()
+    if "@" not in text:
+        return text
+    local, domain = text.rsplit("@", 1)
+    return f"{local.split('+', 1)[0]}@{domain}"
+
+
 RESOURCE_AVAILABLE = "available"
 RESOURCE_ALLOCATED = "allocated"
 RESOURCE_BOUND = "bound"
@@ -164,6 +173,15 @@ class MailboxAllocationLifecycle:
             if resource.status != RESOURCE_AVAILABLE:
                 return False
             return _cooldown_remaining_seconds(resource.get_metadata()) <= 0.0
+
+    def allocated_identifiers(self, *, provider_name: str) -> set[str]:
+        with Session(db.engine) as session:
+            resources = session.exec(
+                select(MailboxResourceModel)
+                .where(MailboxResourceModel.provider_name == _text(provider_name))
+                .where(MailboxResourceModel.status == RESOURCE_ALLOCATED)
+            ).all()
+            return {resource.resource_identifier for resource in resources}
 
     def unavailable_identifiers(self, *, provider_name: str) -> set[str]:
         now = _utcnow()

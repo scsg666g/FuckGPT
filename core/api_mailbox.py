@@ -369,10 +369,22 @@ class ApiMailboxPool(BaseMailbox):
         return entries, {entry.key for entry in entries if entry.key not in unavailable}
 
     def _available_entry(self) -> ApiMailboxEntry:
-        entries, available = self.inventory()
+        from core.mailbox_lifecycle import MailboxAllocationLifecycle, alias_group_key
+
+        entries = self._entries()
+        lifecycle = MailboxAllocationLifecycle()
+        unavailable = lifecycle.unavailable_identifiers(provider_name="api_mailbox")
+        allocated_groups = {
+            alias_group_key(identifier)
+            for identifier in lifecycle.allocated_identifiers(provider_name="api_mailbox")
+            if "@" in str(identifier or "")
+        }
         for entry in entries:
-            if entry.key in available:
-                return entry
+            if entry.key in unavailable:
+                continue
+            if allocated_groups and alias_group_key(entry.key) in allocated_groups:
+                continue
+            return entry
         raise RuntimeError(f"API 邮箱池已用尽（池条目 {len(entries)}，当前可分配 0）")
 
     def _reserve(self, entry: ApiMailboxEntry) -> None:
@@ -446,6 +458,26 @@ class ApiMailboxPool(BaseMailbox):
                 return entry
         raise RuntimeError(f"API 邮箱池未找到账号: {account.email}")
 
+    @staticmethod
+    def _invalid_payload_reason(payload: object | None, raw: str) -> str:
+        if isinstance(payload, dict):
+            code = str(payload.get("code") or "").strip().lower()
+            message = str(payload.get("message") or payload.get("msg") or "").strip()
+            if code in {
+                "invalid_access",
+                "invalid_email",
+                "revoked",
+                "not_found",
+                "mailbox_not_found",
+                "email_not_found",
+            }:
+                return message or code
+            if payload.get("success") is False and payload.get("retryable") is False:
+                return message or code or "邮箱不可用"
+            if any(token in message for token in ("不存在或已撤销", "已撤销", "邮箱不存在")):
+                return message
+        return ""
+
     def _request(self, entry: ApiMailboxEntry) -> tuple[object | None, str]:
         headers = {"Accept": "application/json, text/plain, */*", "User-Agent": "FuckGPT/api-mailbox"}
         if entry.provider in {"flysms", "icsms"} and entry.token:
@@ -470,6 +502,11 @@ class ApiMailboxPool(BaseMailbox):
             payload = response.json()
         except Exception:
             payload = None
+        invalid_reason = self._invalid_payload_reason(payload, raw)
+        if invalid_reason:
+            error = RuntimeError(f"API 邮箱不可用: {invalid_reason}")
+            setattr(error, "mailbox_invalid", True)
+            raise error
         return payload, raw
 
     def _sleep_interruptibly(self, seconds: float) -> None:
@@ -608,11 +645,21 @@ class ApiMailboxPool(BaseMailbox):
         return signatures
 
     def get_current_ids(self, account: MailboxAccount) -> set:
-        try:
-            payload, raw = self._request(self._entry_for_account(account))
-            return self._signatures(payload, raw)
-        except Exception:
-            return set()
+        entry = self._entry_for_account(account)
+        last_error = ""
+        for attempt in range(2):
+            try:
+                payload, raw = self._request(entry)
+                return self._signatures(payload, raw)
+            except Exception as exc:
+                if getattr(exc, "mailbox_invalid", False):
+                    raise
+                last_error = str(exc).strip() or exc.__class__.__name__
+                if attempt == 0:
+                    time.sleep(0.5)
+        error = RuntimeError(f"获取邮箱当前邮件基线失败: {last_error}")
+        setattr(error, "mailbox_transient", True)
+        raise error
 
     def list_messages(self, account: MailboxAccount, limit: int = 10) -> list[dict]:
         del limit
@@ -671,6 +718,8 @@ class ApiMailboxPool(BaseMailbox):
                     return code
                 seen.update(signatures)
             except Exception as exc:
+                if getattr(exc, "mailbox_invalid", False):
+                    raise
                 last_error = str(exc).strip() or exc.__class__.__name__
             if self.poll_interval > 0:
                 self._sleep_interruptibly(self.poll_interval)

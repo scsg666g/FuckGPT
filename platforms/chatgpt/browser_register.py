@@ -10,7 +10,10 @@ import uuid
 from typing import Any, Callable, Optional
 from urllib.parse import urljoin, urlparse
 
+from camoufox import DefaultAddons
 from camoufox.sync_api import Camoufox
+
+from core.camoufox_prefs import LEAN_CAMOUFOX_PREFS
 
 from .._browser_backend import BrowserBackendConfig, keep_browser_context_open, open_browser_backend
 from .constants import (
@@ -3967,7 +3970,11 @@ class ChatGPTBrowserRegister:
             launch_opts = {"headless": self.backend_config.is_headless}
         else:
             proxy = _build_proxy_config(self.proxy)
-            launch_opts = {"headless": self.headless}
+            launch_opts = {
+                "headless": self.headless,
+                "exclude_addons": [DefaultAddons.UBO],
+                "firefox_user_prefs": dict(LEAN_CAMOUFOX_PREFS),
+            }
             if proxy:
                 launch_opts["proxy"] = proxy
                 launch_opts["geoip"] = True
