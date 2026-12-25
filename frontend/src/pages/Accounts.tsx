@@ -2742,7 +2742,7 @@ export default function Accounts() {
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-4 overflow-hidden">
+    <div className="flex min-w-0 flex-col gap-4">
       {detail && <DetailModal acc={detail} onClose={() => setDetail(null)} onSave={() => { setDetail(null); refresh() }} />}
       {showImport && <ImportModal onClose={() => setShowImport(false)} onDone={() => { setShowImport(false); refresh() }} />}
       {showRegister && <RegisterModal platformMeta={platformsMap[tab]} onClose={() => setShowRegister(false)} onDone={refresh} />}
@@ -2778,64 +2778,60 @@ export default function Accounts() {
           }}
         />
       )}
-      <Card className="shrink-0 bg-[var(--bg-pane)]/40 border border-[var(--border)] shadow-sm">
-        <div className="flex flex-col gap-3 px-5 py-4 border-b border-[var(--border)]/50 lg:flex-row lg:items-start lg:justify-between">
-          <div className="flex min-w-0 shrink-0 flex-wrap items-center gap-3">
-            <h1 className="shrink-0 text-lg font-semibold tracking-tight text-[var(--text-primary)]">
-              {platformLabel}
-            </h1>
-            <div className="hidden h-4 w-[1px] bg-[var(--border)] sm:block"></div>
-            <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
-              <button onClick={resetFilters} className="filter-stat-chip">全部 {filterStats.total ?? '—'}</button>
-              <button onClick={() => updateFilter('status', filters.status === 'trial' ? '' : 'trial')} className={`filter-stat-chip filter-stat-success ${filters.status === 'trial' ? 'is-active' : ''}`}>试用 {filterStats.trial ?? '—'}</button>
-              <button onClick={() => updateFilter('status', filters.status === 'subscribed' ? '' : 'subscribed')} className={`filter-stat-chip filter-stat-accent ${filters.status === 'subscribed' ? 'is-active' : ''}`}>订阅 {filterStats.subscribed ?? '—'}</button>
-              <button onClick={() => updateFilter('mailbox_bound', filters.mailbox_bound === 'bound' ? '' : 'bound')} className={`filter-stat-chip ${filters.mailbox_bound === 'bound' ? 'is-active' : ''}`}>验证邮箱 {filterStats.mailbox_bound ?? '—'}</button>
-              <button onClick={() => updateFilter('checked_state', filters.checked_state === 'unchecked' ? '' : 'unchecked')} className={`filter-stat-chip filter-stat-warning ${filters.checked_state === 'unchecked' ? 'is-active' : ''}`}>未检测 {filterStats.unchecked ?? '—'}</button>
-              <button onClick={() => updateFilter('codex_auth_state', filters.codex_auth_state === 'unauthorized' ? '' : 'unauthorized')} className={`filter-stat-chip ${filters.codex_auth_state === 'unauthorized' ? 'is-active' : ''}`}>Codex 未授权 {filterStats.codex_unauthorized ?? '—'}</button>
-              <button onClick={() => updateFilter('push_status', filters.push_status === 'not_pushed' ? '' : 'not_pushed')} className={`filter-stat-chip ${filters.push_status === 'not_pushed' ? 'is-active' : ''}`}>未推送 {filterStats.push_not_pushed ?? '—'}</button>
-              <button onClick={() => updateFilter('push_status', filters.push_status === 'failed' ? '' : 'failed')} className={`filter-stat-chip filter-stat-danger ${filters.push_status === 'failed' ? 'is-active' : ''}`}>推送失败 {filterStats.push_failed ?? '—'}</button>
-              <button onClick={() => updateFilter('status', filters.status === 'invalid' ? '' : 'invalid')} className={`filter-stat-chip filter-stat-danger ${filters.status === 'invalid' ? 'is-active' : ''}`}>失效 {filterStats.invalid ?? '—'}</button>
-              <button onClick={() => updateFilter('status', filters.status === 'deactivated' ? '' : 'deactivated')} className={`filter-stat-chip filter-stat-danger ${filters.status === 'deactivated' ? 'is-active' : ''}`}>封号 {filterStats.deactivated ?? '—'}</button>
-              {statsError && <span role="alert" className="text-red-500">统计加载失败，请刷新。</span>}
-              {selectedCount > 0 && <span className="flex items-center rounded-full bg-[var(--text-primary)]/10 px-2 py-0.5 font-medium text-[var(--text-primary)] ring-1 ring-inset ring-[var(--text-primary)]/20">{t('accounts.selected', { count: selectedCount })}</span>}
-            </div>
-          </div>
-          <div className="flex w-full flex-wrap items-center gap-2 lg:w-auto lg:justify-end">
-            <Button size="sm" onClick={() => setShowRegister(true)} className="h-8 shrink-0 whitespace-nowrap shadow-sm">
-              <Plus className="mr-1.5 h-3.5 w-3.5 shrink-0" />
-              {t('accounts.autoRegister')}
-            </Button>
-            <div className="hidden h-4 w-[1px] shrink-0 bg-[var(--border)] sm:block"></div>
-            <Button size="sm" variant="outline" onClick={() => setShowImport(true)} className={ACCOUNT_TOOL_BUTTON_CLASS}>
-              <Upload className="mr-1.5 h-3.5 w-3.5 shrink-0" />
-              {t('accounts.import')}
-            </Button>
-            {tab === 'chatgpt' ? (
-              <ExportMenu
-                total={total}
-                filters={filters}
-                selectedIds={[...selectedIds]}
-              />
-            ) : (
-              <Button size="sm" variant="outline" onClick={exportCsv} disabled={accounts.length === 0} className={ACCOUNT_TOOL_BUTTON_CLASS}>
-                <Download className="mr-1.5 h-3.5 w-3.5 shrink-0" />
-                {t('accounts.export')}
-              </Button>
-            )}
-            <PushMenu
-              targets={pushTargets}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="font-semibold">{platformLabel}</h1>
+        <div className="flex w-full flex-wrap items-center gap-2 lg:w-auto lg:justify-end">
+          <Button size="sm" onClick={() => setShowRegister(true)} className="h-8 shrink-0 whitespace-nowrap shadow-sm">
+            <Plus className="mr-1.5 h-3.5 w-3.5 shrink-0" />
+            {t('accounts.autoRegister')}
+          </Button>
+          <div className="hidden h-4 w-[1px] shrink-0 bg-[var(--border)] sm:block"></div>
+          <Button size="sm" variant="outline" onClick={() => setShowImport(true)} className={ACCOUNT_TOOL_BUTTON_CLASS}>
+            <Upload className="mr-1.5 h-3.5 w-3.5 shrink-0" />
+            {t('accounts.import')}
+          </Button>
+          {tab === 'chatgpt' ? (
+            <ExportMenu
               total={total}
               filters={filters}
               selectedIds={[...selectedIds]}
-              onPush={pushAccounts}
             />
+          ) : (
+            <Button size="sm" variant="outline" onClick={exportCsv} disabled={accounts.length === 0} className={ACCOUNT_TOOL_BUTTON_CLASS}>
+              <Download className="mr-1.5 h-3.5 w-3.5 shrink-0" />
+              {t('accounts.export')}
+            </Button>
+          )}
+          <PushMenu
+            targets={pushTargets}
+            total={total}
+            filters={filters}
+            selectedIds={[...selectedIds]}
+            onPush={pushAccounts}
+          />
+        </div>
+      </div>
+      <Card className="p-0">
+        <div className="record-tools">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
+            <button onClick={resetFilters} className="filter-stat-chip">全部 {filterStats.total ?? '—'}</button>
+            <button onClick={() => updateFilter('status', filters.status === 'trial' ? '' : 'trial')} className={`filter-stat-chip filter-stat-success ${filters.status === 'trial' ? 'is-active' : ''}`}>试用 {filterStats.trial ?? '—'}</button>
+            <button onClick={() => updateFilter('status', filters.status === 'subscribed' ? '' : 'subscribed')} className={`filter-stat-chip filter-stat-accent ${filters.status === 'subscribed' ? 'is-active' : ''}`}>订阅 {filterStats.subscribed ?? '—'}</button>
+            <button onClick={() => updateFilter('mailbox_bound', filters.mailbox_bound === 'bound' ? '' : 'bound')} className={`filter-stat-chip ${filters.mailbox_bound === 'bound' ? 'is-active' : ''}`}>验证邮箱 {filterStats.mailbox_bound ?? '—'}</button>
+            <button onClick={() => updateFilter('checked_state', filters.checked_state === 'unchecked' ? '' : 'unchecked')} className={`filter-stat-chip filter-stat-warning ${filters.checked_state === 'unchecked' ? 'is-active' : ''}`}>未检测 {filterStats.unchecked ?? '—'}</button>
+            <button onClick={() => updateFilter('codex_auth_state', filters.codex_auth_state === 'unauthorized' ? '' : 'unauthorized')} className={`filter-stat-chip ${filters.codex_auth_state === 'unauthorized' ? 'is-active' : ''}`}>Codex 未授权 {filterStats.codex_unauthorized ?? '—'}</button>
+            <button onClick={() => updateFilter('push_status', filters.push_status === 'not_pushed' ? '' : 'not_pushed')} className={`filter-stat-chip ${filters.push_status === 'not_pushed' ? 'is-active' : ''}`}>未推送 {filterStats.push_not_pushed ?? '—'}</button>
+            <button onClick={() => updateFilter('push_status', filters.push_status === 'failed' ? '' : 'failed')} className={`filter-stat-chip filter-stat-danger ${filters.push_status === 'failed' ? 'is-active' : ''}`}>推送失败 {filterStats.push_failed ?? '—'}</button>
+            <button onClick={() => updateFilter('status', filters.status === 'invalid' ? '' : 'invalid')} className={`filter-stat-chip filter-stat-danger ${filters.status === 'invalid' ? 'is-active' : ''}`}>失效 {filterStats.invalid ?? '—'}</button>
+            <button onClick={() => updateFilter('status', filters.status === 'deactivated' ? '' : 'deactivated')} className={`filter-stat-chip filter-stat-danger ${filters.status === 'deactivated' ? 'is-active' : ''}`}>封号 {filterStats.deactivated ?? '—'}</button>
+            {statsError && <span role="alert" className="text-red-500">统计加载失败，请刷新。</span>}
+            {selectedCount > 0 && <span className="flex items-center rounded-full bg-[var(--text-primary)]/10 px-2 py-0.5 font-medium text-[var(--text-primary)] ring-1 ring-inset ring-[var(--text-primary)]/20">{t('accounts.selected', { count: selectedCount })}</span>}
           </div>
         </div>
-        
         {/* Search & Filter Toolbar */}
-        <div className="flex flex-wrap items-center justify-between gap-3 bg-[var(--bg-pane)]/20 px-5 py-2.5">
+        <div className="flex flex-col gap-3 px-4 py-3">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-            <div className="relative min-w-[260px] flex-1 max-w-xl">
+            <div className="relative min-w-[min(100%,260px)] flex-1 max-w-xl">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
               <input
                 type="text"
@@ -2881,7 +2877,7 @@ export default function Accounts() {
             )}
           </div>
           
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <select
               value={batchProxyMode}
               onChange={e => setBatchProxyMode(e.target.value)}
@@ -3194,7 +3190,7 @@ export default function Accounts() {
                 </td>
                 <td className="overflow-hidden px-3 py-2.5 font-mono text-[13px] text-[var(--text-muted)] align-top">
                   <div className="flex min-w-0 items-center gap-1.5">
-                    <span className="truncate blur-[3px] transition-all cursor-default hover:blur-none select-none hover:select-auto hover:text-[var(--text-primary)]" title={acc.password}>{acc.password}</span>
+                    <span className="select-none">{acc.password ? '••••••••' : '—'}</span>
                     <button onClick={e => { e.stopPropagation(); copy(acc.password) }} className="text-[var(--text-muted)] hover:text-[var(--text-primary)] opacity-0 group-hover:opacity-100 transition-opacity"><Copy className="h-3 w-3" /></button>
                   </div>
                 </td>

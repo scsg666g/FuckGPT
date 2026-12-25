@@ -195,7 +195,7 @@ function jsonBlock(value: unknown) {
 
 function StatusPill({ status }: { status?: string }) {
   return (
-    <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium ring-1 ring-inset ${statusPillClass(status)}`}>
+    <span className={`status-badge inline-flex items-center whitespace-nowrap rounded-md px-2 py-0.5 text-xs font-medium ring-1 ring-inset ${statusPillClass(status)}`}>
       <span className={`mr-1 h-1 w-1 rounded-full ${statusDotClass(status)}`} />
       {statusLabel(status)}
     </span>
@@ -1030,12 +1030,12 @@ export default function MailboxResources() {
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-3">
+    <div className="flex min-w-0 flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <h1 className="text-lg font-semibold text-[var(--text-primary)]">邮箱资源</h1>
           <div className="mt-1 text-[12px] text-[var(--text-muted)]">
-            {payload.paths?.accounts ? <span className="break-all">JSON: {payload.paths.accounts}</span> : "本地邮箱资源"}
+            匹配 {total} 条记录
           </div>
         </div>
         <Button variant="outline" size="sm" onClick={() => { setNotice(""); setSelected(new Map()); load(); }} disabled={selectionDisabled}>
@@ -1055,35 +1055,36 @@ export default function MailboxResources() {
         </div>
       ) : null}
 
-      <Card className="shrink-0 bg-[var(--bg-pane)]/40 border border-[var(--border)] shadow-sm">
-        <div className="flex flex-wrap items-center gap-2 p-3">
+      <Card className="record-panel">
+        <div className="record-tools">
           <div className="relative w-full min-w-[220px] sm:w-72">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
             <input
               value={searchDraft}
               disabled={Boolean(bulkAction)}
               onChange={(event) => setSearchDraft(event.target.value)}
+              aria-label="搜索邮箱、来源、账号"
               placeholder="搜索邮箱、来源、账号"
               className="control-surface control-surface-compact pl-8"
             />
           </div>
-          <select className="control-surface control-surface-compact w-auto! min-w-28" value={statusFilter} disabled={Boolean(bulkAction)} onChange={(event) => { setStatusFilter(event.target.value); setPage(1); }}>
+          <select aria-label="邮箱状态" className="control-surface control-surface-compact w-auto! min-w-28" value={statusFilter} disabled={Boolean(bulkAction)} onChange={(event) => { setStatusFilter(event.target.value); setPage(1); }}>
             {statusOptions.map((option) => (
               <option key={option.value} value={option.value}>{option.label}</option>
             ))}
           </select>
-          <select className="control-surface control-surface-compact w-auto! min-w-32" value={providerFilter} disabled={Boolean(bulkAction)} onChange={(event) => { setProviderFilter(event.target.value); setPage(1); }}>
-            <option value="all">全部 Provider</option>
+          <select aria-label="服务商" className="control-surface control-surface-compact w-auto! min-w-32" value={providerFilter} disabled={Boolean(bulkAction)} onChange={(event) => { setProviderFilter(event.target.value); setPage(1); }}>
+            <option value="all">全部服务商</option>
             {providers.map((provider) => (
               <option key={provider} value={provider}>{provider}</option>
             ))}
           </select>
-          <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)]">
+          <div className="flex w-full flex-wrap items-center gap-2 text-xs text-[var(--text-muted)]">
             {statusChips.map(chip => (
               <button key={chip.value} type="button" aria-pressed={statusFilter === chip.value}
                 disabled={Boolean(bulkAction)}
                 title={chip.value === "any" ? "查看全部记录，含已归档" : chip.label}
-                className={`rounded border px-2 py-1 hover:border-[var(--accent-edge)] ${statusFilter === chip.value ? "border-[var(--accent-edge)] bg-[var(--accent-soft)] text-[var(--text-primary)]" : "border-[var(--border)] bg-[var(--bg-card)]"}`}
+                className={`filter-stat-chip ${statusFilter === chip.value ? "is-active" : ""}`}
                 onClick={() => {
                   if (chip.value === "any") {
                     setSearchDraft("");
@@ -1105,12 +1106,11 @@ export default function MailboxResources() {
               </span>
             )}
           </div>
-          <div className="ml-auto text-xs text-[var(--text-muted)]">匹配 {total}</div>
         </div>
         {pool && "error" in pool && (
           <p role="status" className="px-3 pb-3 text-xs text-amber-600 dark:text-amber-400">{pool.error}</p>
         )}
-        <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border)] px-3 py-2">
+        <div className={`record-tools ${selectedCount ? "bg-[var(--accent-soft)]" : ""}`}>
           <Button variant="outline" size="sm" disabled={!pageResources.length || selectionDisabled} onClick={togglePage}>
             {allPageSelected ? "取消本页" : "全选本页"}
           </Button>
@@ -1127,12 +1127,12 @@ export default function MailboxResources() {
             </Button>
             <span className="text-xs text-[var(--text-muted)]">已选 {selectedCount}</span>
           </>}
-          <Button variant="outline" size="sm" className="ml-auto text-red-500"
+          {selectedCount > 0 && <Button variant="outline" size="sm" className="ml-auto text-red-500"
             disabled={selectionDisabled || !deletable.length} onClick={() => permanentlyDelete(deletable)}
             title="永久删除所选资源及其绑定和分配历史，跳过已分配的邮箱">
             <Trash2 className="mr-1.5 h-3.5 w-3.5" />
             {deleting ? "删除中…" : `删除已选 (${deletable.length})`}
-          </Button>
+          </Button>}
         </div>
         {selectedCount > 0 ? (
           <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border)] px-3 py-2">
@@ -1158,11 +1158,8 @@ export default function MailboxResources() {
             </Button>
           </div>
         ) : null}
-      </Card>
-
-      <Card className="flex min-h-0 flex-1 flex-col overflow-hidden p-0 border border-[var(--border)] shadow-sm">
-        <div ref={tableScroll} className="glass-table-wrap min-h-0 flex-1 overflow-auto">
-          <table className="table-fixed w-full min-w-[960px] text-sm">
+        <div ref={tableScroll} className="glass-table-wrap overflow-auto">
+          <table className="mail-table table-fixed w-full min-w-[960px] text-sm">
             <colgroup>
               <col className="w-10" />
               <col className="w-[31%]" />
@@ -1188,7 +1185,7 @@ export default function MailboxResources() {
                 </th>
                 <th className="px-3 py-2 text-left">邮箱号</th>
                 <th className="px-3 py-2 text-left">状态</th>
-                <th className="px-3 py-2 text-left">Provider</th>
+                <th className="px-3 py-2 text-left">服务商</th>
                 <th className="px-3 py-2 text-left">ChatGPT 账号</th>
                 <th className="px-3 py-2 text-left">更新时间</th>
                 <th className="px-3 py-2 text-right">操作</th>
@@ -1228,9 +1225,9 @@ export default function MailboxResources() {
                   <td className="px-3 py-2.5 align-top font-mono text-sm text-[var(--text-primary)]">
                     <div className="min-w-0">
                       <div className="truncate tracking-tight" title={resource.address}>{resource.address}</div>
-                      <div className="mt-1 truncate text-xs text-[var(--text-muted)]">
-                        {resource.address_type || "primary"}
-                      </div>
+                      {resource.address_type && resource.address_type !== "primary" && (
+                        <div className="mt-1 truncate text-xs text-[var(--text-muted)]">{resource.address_type}</div>
+                      )}
                     </div>
                   </td>
                   <td className="px-3 py-2.5 align-top">
@@ -1258,7 +1255,7 @@ export default function MailboxResources() {
                     {formatCompactTime(resource.updated_at || resource.created_at)}
                   </td>
                   <td className="px-3 py-2.5 align-top" onClick={(event) => event.stopPropagation()}>
-                    <div className="flex items-center justify-end opacity-60 transition-opacity group-hover:opacity-100">
+                    <div className="flex items-center justify-end">
                       <button type="button" disabled={selectionDisabled || resource.status === "allocated"}
                         onClick={() => permanentlyDelete([resource])} aria-label={`永久删除 ${resource.address}`}
                         title={resource.status === "allocated" ? "邮箱正在使用" : "永久删除邮箱资源"}

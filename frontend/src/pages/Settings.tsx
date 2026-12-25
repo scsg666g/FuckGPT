@@ -67,7 +67,7 @@ export default function Settings({ providerType = 'mailbox' }: { providerType?: 
           {error}
         </div>
       )}
-      <div className="rounded-lg border border-[var(--accent-edge)] bg-[var(--accent-soft)] px-4 py-3 text-sm text-[var(--text-secondary)]">
+      <div className="mb-6 text-[13px] leading-5 text-[var(--text-muted)]">
         {t(tabCopy.usageKey)}
       </div>
       <ProviderCards

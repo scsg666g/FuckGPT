@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { Sun, Moon, Monitor } from "lucide-react";
+import { Sun, Moon, Monitor, Check, Palette, SlidersHorizontal, ShieldCheck, Save } from "lucide-react";
 import { cn, apiFetch } from "@/lib/utils";
 import {
   getConfig,
@@ -11,41 +11,48 @@ import type { ConfigOptionsResponse } from "@/lib/config-options";
 import { LANGUAGE_OPTIONS, type Language } from "@/lib/i18n";
 import { useI18n } from "@/lib/i18n-context";
 import { Button } from "@/components/ui/button";
-import { Save } from "lucide-react";
+import "./settings.css";
 import Settings from "@/pages/Settings";
 
-/* ------------------------------------------------------------------ */
-/*  Tab definitions                                                    */
-/* ------------------------------------------------------------------ */
-/*  Reusable setting group card                                        */
-/* ------------------------------------------------------------------ */
-function SettingGroup({
-  title,
-  desc,
-  children,
-}: {
+function SettingGroup({ title, desc, icon: Icon, children }: {
   title: string;
-  desc?: string;
+  desc: string;
+  icon: typeof Sun;
   children: React.ReactNode;
 }) {
   return (
-    <div className="space-y-3">
-      <div>
-        <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
-          {title}
-        </h3>
-        {desc && (
-          <p className="mt-0.5 text-[13px] text-[var(--text-muted)]">{desc}</p>
-        )}
+    <section className="settings-section">
+      <div className="flex items-start gap-3">
+        <span className="rounded-xl bg-[var(--accent-soft)] p-2.5 text-[var(--text-accent)]"><Icon size={19} /></span>
+        <div>
+          <h2 className="text-base font-semibold">{title}</h2>
+          <p className="mt-1 text-[13px] leading-5 text-[var(--text-muted)]">{desc}</p>
+        </div>
       </div>
       {children}
-    </div>
+    </section>
   );
 }
 
-/* ------------------------------------------------------------------ */
-/*  Theme selector                                                     */
-/* ------------------------------------------------------------------ */
+function ThemePreview({ mode }: { mode: string }) {
+  return (
+    <span className="theme-preview" aria-hidden="true">
+      {(mode === "system" ? ["light", "dark"] : [mode]).map(scheme => (
+        <span key={scheme} className={`sample-window sample-${scheme}`}>
+          <span className="sample-nav"><i /><i /><i /></span>
+          <span className="sample-content">
+            <i />
+            <span className="sample-chart">
+              {[32, 54, 41, 78, 64, 95, 78, 100].map((height, index) =>
+                <i key={index} style={{ height: `${height}%` }} />)}
+            </span>
+          </span>
+        </span>
+      ))}
+    </span>
+  );
+}
+
 const THEME_OPTIONS = [
   { value: "light", labelKey: "settings.theme.light", icon: Sun },
   { value: "dark", labelKey: "settings.theme.dark", icon: Moon },
@@ -61,20 +68,14 @@ function ThemeSelector({
 }) {
   const { t } = useI18n();
   return (
-    <div className="inline-flex rounded-xl border border-[var(--border)] bg-[var(--chip-bg)] p-1">
+    <div className="theme-picker" role="group" aria-label={t("settings.theme.title")}>
       {THEME_OPTIONS.map(({ value, labelKey, icon: Icon }) => (
-        <button
-          key={value}
-          onClick={() => setTheme(value)}
-          className={cn(
-            "inline-flex items-center gap-2 rounded-xl px-5 py-2.5 text-sm font-medium transition-all",
-            theme === value
-              ? "bg-[var(--accent)] text-white shadow-sm"
-              : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
-          )}
-        >
-          <Icon className="h-4 w-4" />
-          {t(labelKey)}
+        <button key={value} onClick={() => setTheme(value)} aria-pressed={theme === value}>
+          <ThemePreview mode={value} />
+          <span className="flex items-center justify-center gap-2 text-[13px]">
+            <Icon size={15} />{t(labelKey)}
+          </span>
+          {theme === value && <span className="theme-check"><Check size={13} strokeWidth={3} /></span>}
         </button>
       ))}
     </div>
@@ -93,11 +94,12 @@ function LanguageSelector({
       {LANGUAGE_OPTIONS.map(({ value, label }) => (
         <button
           key={value}
+          aria-pressed={language === value}
           onClick={() => setLanguage(value)}
           className={cn(
-            "inline-flex items-center gap-2 rounded-xl px-5 py-2.5 text-sm font-medium transition-all",
+            "inline-flex items-center gap-2 rounded-lg px-4 py-1.5 text-[13px] font-medium transition-all",
             language === value
-              ? "bg-[var(--accent)] text-white shadow-sm"
+              ? "bg-[var(--bg-card)] text-[var(--text-accent)] shadow-sm"
               : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
           )}
         >
@@ -108,9 +110,6 @@ function LanguageSelector({
   );
 }
 
-/* ------------------------------------------------------------------ */
-/*  General tab — theme + default register strategy + browser reuse    */
-/* ------------------------------------------------------------------ */
 function GeneralTab({
   theme,
   setTheme,
@@ -122,6 +121,8 @@ function GeneralTab({
   const [form, setForm] = useState<Record<string, string>>({});
   const [configOptions, setConfigOptions] =
     useState<ConfigOptionsResponse | null>(null);
+  const [loadError, setLoadError] = useState(false);
+  const [saveError, setSaveError] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const mailCodeWait = form.registration_mail_code_timeout_seconds ?? "";
@@ -129,17 +130,15 @@ function GeneralTab({
     (/^\d+$/.test(mailCodeWait) && Number(mailCodeWait) > 0 && Number(mailCodeWait) <= 2147483647);
 
   useEffect(() => {
-    Promise.all([
-      getConfig().catch(() => ({})),
-      getConfigOptions().catch(() => null),
-    ]).then(([cfg, opts]) => {
+    Promise.all([getConfig(), getConfigOptions()]).then(([cfg, opts]) => {
       setForm(cfg);
-      if (opts) setConfigOptions(opts);
-    });
+      setConfigOptions(opts);
+    }).catch(() => setLoadError(true));
   }, []);
 
   const save = async () => {
     setSaving(true);
+    setSaveError(false);
     try {
       await apiFetch("/config", {
         method: "PUT",
@@ -148,6 +147,8 @@ function GeneralTab({
       invalidateConfigCache();
       setSaved(true);
       setTimeout(() => setSaved(false), 2000);
+    } catch {
+      setSaveError(true);
     } finally {
       setSaving(false);
     }
@@ -156,145 +157,151 @@ function GeneralTab({
   const executorOptions = configOptions?.executor_options || [];
   const identityOptions = configOptions?.identity_mode_options || [];
   return (
-    <div className="space-y-8">
-      <SettingGroup
-        title={t("settings.theme.title")}
-        desc={t("settings.theme.desc")}
-      >
+    <div className="space-y-5">
+      <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-3 bg-[var(--bg-base)] py-2">
+        <h1 className="font-semibold">{t("settings.title.general")}</h1>
+        <Button onClick={save} disabled={!configOptions || saving || !validMailCodeWait}>
+          <Save className="mr-2 h-4 w-4" />
+          {saved
+            ? `${t("common.saved")} ✓`
+            : saving
+              ? t("common.saving")
+              : t("common.saveSettings")}
+        </Button>
+      </div>
+      {saveError && <p role="alert" className="text-sm text-red-500">{t("settings.saveError")}</p>}
+      <SettingGroup icon={Palette} title={t("settings.theme.title")} desc={t("settings.theme.desc")}>
         <ThemeSelector theme={theme} setTheme={setTheme} />
-      </SettingGroup>
-
-      <SettingGroup title={t("language.title")} desc={t("language.desc")}>
-        <LanguageSelector language={language} setLanguage={setLanguage} />
-      </SettingGroup>
-
-      <div className="border-t border-[var(--border)]" />
-
-      <SettingGroup
-        title={t("settings.defaultStrategy.title")}
-        desc={t("settings.defaultStrategy.desc")}
-      >
-        <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-card)] divide-y divide-[var(--border)]/50">
-          <SettingRow label={t("settings.defaultIdentity")}>
-            <select
-              value={
-                form.default_identity_provider ||
-                identityOptions[0]?.value ||
-                ""
-              }
-              onChange={(e) =>
-                setForm((f) => ({
-                  ...f,
-                  default_identity_provider: e.target.value,
-                }))
-              }
-              className="control-surface appearance-none"
-            >
-              {identityOptions.map((o) => (
-                <option key={o.value} value={o.value}>
-                  {o.label}
-                </option>
-              ))}
-            </select>
-          </SettingRow>
-          <SettingRow label={t("settings.defaultExecutor")}>
-            <select
-              value={form.default_executor || executorOptions[0]?.value || ""}
-              onChange={(e) =>
-                setForm((f) => ({ ...f, default_executor: e.target.value }))
-              }
-              className="control-surface appearance-none"
-            >
-              {executorOptions.map((o) => (
-                <option key={o.value} value={o.value}>
-                  {o.label}
-                </option>
-              ))}
-            </select>
-          </SettingRow>
-          <SettingRow label={t("settings.reviewMailboxTimeout")}>
-            <label className="flex items-center gap-2 text-sm text-[var(--text-secondary)]">
-              <input type="checkbox" className="checkbox-accent h-4 w-4"
-                aria-label={t("settings.reviewMailboxTimeout")}
-                checked={form.review_mailbox_on_code_timeout === "true"}
-                onChange={(e) => setForm((f) => ({ ...f, review_mailbox_on_code_timeout: String(e.target.checked) }))} />
-              {t("settings.reviewMailboxTimeoutHint")}
-            </label>
-          </SettingRow>
-          <SettingRow label={t("settings.mailCodeWait")}>
-            <input className="control-surface w-full" inputMode="numeric"
-              aria-label={t("settings.mailCodeWait")} aria-invalid={!validMailCodeWait}
-              aria-describedby={validMailCodeWait ? undefined : "mail-code-wait-error"}
-              placeholder={t("settings.mailCodeWaitDefault")} value={mailCodeWait}
-              onChange={(event) => {
-                const value = event.target.value;
-                setForm((previous) => ({ ...previous, registration_mail_code_timeout_seconds: value }));
-              }} />
-            {!validMailCodeWait && (
-              <p id="mail-code-wait-error" role="alert" className="mt-1 text-xs text-red-500">
-                {t("settings.mailCodeWaitInvalid")}
-              </p>
-            )}
-          </SettingRow>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-soft)] pt-4">
+          <div>
+            <h3 className="text-sm font-medium">{t("language.title")}</h3>
+            <p className="mt-1 text-xs text-[var(--text-muted)]">{t("language.desc")}</p>
+          </div>
+          <LanguageSelector language={language} setLanguage={setLanguage} />
         </div>
       </SettingGroup>
 
-      <div className="border-t border-[var(--border)]" />
-
-      <SettingGroup
-        title={t("settings.accountValidity.title")}
-        desc={t("settings.accountValidity.desc")}
-      >
-        <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-card)] divide-y divide-[var(--border)]/50">
-          <SettingRow label={t("settings.accountValidity.enabled")}>
-            <label className="flex items-center justify-end gap-2 text-sm text-[var(--text-secondary)]">
-              <input type="checkbox" checked={form.account_validity_auto_enabled === "true"}
-                onChange={(e) => setForm((f) => ({ ...f, account_validity_auto_enabled: String(e.target.checked) }))}
-                className="checkbox-accent h-4 w-4" />
-              {form.account_validity_auto_enabled === "true" ? t("common.enabled") : t("common.disabled")}
-            </label>
-          </SettingRow>
-          {[
-            ["account_validity_startup_delay_seconds", t("settings.accountValidity.startupDelay"), 0, 86400],
-            ["account_validity_interval_minutes", t("settings.accountValidity.interval"), 5, 43200],
-            ["account_validity_batch_limit", t("settings.accountValidity.batchLimit"), 1, 1000],
-            ["account_validity_concurrency", t("settings.accountValidity.concurrency"), 1, 20],
-            ["account_validity_request_timeout_seconds", t("settings.accountValidity.timeout"), 5, 300],
-          ].map(([key, label, min, max]) => (
-            <SettingRow key={String(key)} label={String(label)}>
-              <input type="number" min={Number(min)} max={Number(max)} value={form[String(key)] || ""}
-                onChange={(e) => setForm((f) => ({ ...f, [String(key)]: e.target.value }))}
-                className="control-surface w-full" />
+      {loadError && <p role="alert" className="text-sm text-red-500">{t("settings.loadError")}</p>}
+      {!loadError && !configOptions && <p role="status">{t("common.loading")}</p>}
+      {configOptions && <>
+        <SettingGroup icon={SlidersHorizontal}
+          title={t("settings.defaultStrategy.title")}
+          desc={t("settings.defaultStrategy.desc")}
+        >
+          <div className="divide-y divide-[var(--border-soft)] border-t border-[var(--border-soft)]">
+            <SettingRow label={t("settings.defaultIdentity")}>
+              <select aria-label={t("settings.defaultIdentity")}
+                value={
+                  form.default_identity_provider ||
+                  identityOptions[0]?.value ||
+                  ""
+                }
+                onChange={(e) =>
+                  setForm((f) => ({
+                    ...f,
+                    default_identity_provider: e.target.value,
+                  }))
+                }
+                className="control-surface"
+              >
+                {identityOptions.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
             </SettingRow>
-          ))}
-          <SettingRow label={t("settings.accountValidity.proxyMode")}>
-            <select value={form.account_validity_proxy_mode || "direct"}
-              onChange={(e) => setForm((f) => ({ ...f, account_validity_proxy_mode: e.target.value }))}
-              className="control-surface w-full appearance-none">
-              <option value="direct">{t("settings.accountValidity.proxyDirect")}</option>
-              <option value="manual">{t("settings.accountValidity.proxyManual")}</option>
-              <option value="proxy_service">{t("settings.accountValidity.proxyService")}</option>
-            </select>
-          </SettingRow>
-          {form.account_validity_proxy_mode === "manual" && (
-            <SettingRow label={t("settings.accountValidity.proxyUrl")}>
-              <input value={form.account_validity_proxy_url || ""}
-                onChange={(e) => setForm((f) => ({ ...f, account_validity_proxy_url: e.target.value }))}
-                placeholder="http://127.0.0.1:7890" className="control-surface w-full" />
+            <SettingRow label={t("settings.defaultExecutor")}>
+              <select aria-label={t("settings.defaultExecutor")}
+                value={form.default_executor || executorOptions[0]?.value || ""}
+                onChange={(e) =>
+                  setForm((f) => ({ ...f, default_executor: e.target.value }))
+                }
+                className="control-surface"
+              >
+                {executorOptions.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
             </SettingRow>
-          )}
-        </div>
-        <p className="text-xs leading-5 text-[var(--text-muted)]">{t("settings.accountValidity.invalidRule")}</p>
-      </SettingGroup>
+            <SettingRow label={t("settings.reviewMailboxTimeout")}>
+              <label className="flex items-center gap-2 text-sm text-[var(--text-secondary)]">
+                <input type="checkbox" className="setting-switch"
+                  aria-label={t("settings.reviewMailboxTimeout")}
+                  checked={form.review_mailbox_on_code_timeout === "true"}
+                  onChange={(e) => setForm((f) => ({ ...f, review_mailbox_on_code_timeout: String(e.target.checked) }))} />
+                {t("settings.reviewMailboxTimeoutHint")}
+              </label>
+            </SettingRow>
+            <SettingRow label={t("settings.mailCodeWait")}>
+              <input className="control-surface w-full" inputMode="numeric"
+                aria-label={t("settings.mailCodeWait")} aria-invalid={!validMailCodeWait}
+                aria-describedby={validMailCodeWait ? undefined : "mail-code-wait-error"}
+                placeholder={t("settings.mailCodeWaitDefault")} value={mailCodeWait}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  setForm((previous) => ({ ...previous, registration_mail_code_timeout_seconds: value }));
+                }} />
+              {!validMailCodeWait && (
+                <p id="mail-code-wait-error" role="alert" className="mt-1 text-xs text-red-500">
+                  {t("settings.mailCodeWaitInvalid")}
+                </p>
+              )}
+            </SettingRow>
+          </div>
+        </SettingGroup>
 
-      <Button onClick={save} disabled={saving || !validMailCodeWait} className="w-full">
-        <Save className="mr-2 h-4 w-4" />
-        {saved
-          ? `${t("common.saved")} ✓`
-          : saving
-            ? t("common.saving")
-            : t("common.saveSettings")}
-      </Button>
+        <SettingGroup icon={ShieldCheck}
+          title={t("settings.accountValidity.title")}
+          desc={t("settings.accountValidity.desc")}
+        >
+          <div className="divide-y divide-[var(--border-soft)] border-t border-[var(--border-soft)]">
+            <SettingRow label={t("settings.accountValidity.enabled")}>
+              <label className="flex items-center justify-end gap-2 text-sm text-[var(--text-secondary)]">
+                <input type="checkbox" aria-label={t("settings.accountValidity.enabled")} checked={form.account_validity_auto_enabled === "true"}
+                  onChange={(e) => setForm((f) => ({ ...f, account_validity_auto_enabled: String(e.target.checked) }))}
+                  className="setting-switch" />
+                {form.account_validity_auto_enabled === "true" ? t("common.enabled") : t("common.disabled")}
+              </label>
+            </SettingRow>
+            {form.account_validity_auto_enabled === "true" && <>
+              {[
+                ["account_validity_startup_delay_seconds", t("settings.accountValidity.startupDelay"), 0, 86400],
+                ["account_validity_interval_minutes", t("settings.accountValidity.interval"), 5, 43200],
+                ["account_validity_batch_limit", t("settings.accountValidity.batchLimit"), 1, 1000],
+                ["account_validity_concurrency", t("settings.accountValidity.concurrency"), 1, 20],
+                ["account_validity_request_timeout_seconds", t("settings.accountValidity.timeout"), 5, 300],
+              ].map(([key, label, min, max]) => (
+                <SettingRow key={String(key)} label={String(label)}>
+                  <input type="number" aria-label={String(label)} min={Number(min)} max={Number(max)} value={form[String(key)] || ""}
+                    onChange={(e) => setForm((f) => ({ ...f, [String(key)]: e.target.value }))}
+                    className="control-surface w-full" />
+                </SettingRow>
+              ))}
+              <SettingRow label={t("settings.accountValidity.proxyMode")}>
+                <select aria-label={t("settings.accountValidity.proxyMode")} value={form.account_validity_proxy_mode || "direct"}
+                  onChange={(e) => setForm((f) => ({ ...f, account_validity_proxy_mode: e.target.value }))}
+                  className="control-surface w-full">
+                  <option value="direct">{t("settings.accountValidity.proxyDirect")}</option>
+                  <option value="manual">{t("settings.accountValidity.proxyManual")}</option>
+                  <option value="proxy_service">{t("settings.accountValidity.proxyService")}</option>
+                </select>
+              </SettingRow>
+              {form.account_validity_proxy_mode === "manual" && (
+                <SettingRow label={t("settings.accountValidity.proxyUrl")}>
+                  <input aria-label={t("settings.accountValidity.proxyUrl")} value={form.account_validity_proxy_url || ""}
+                    onChange={(e) => setForm((f) => ({ ...f, account_validity_proxy_url: e.target.value }))}
+                    placeholder="http://127.0.0.1:7890" className="control-surface w-full" />
+                </SettingRow>
+              )}
+              <p className="pt-3 text-xs leading-5 text-[var(--text-muted)]">{t("settings.accountValidity.invalidRule")}</p>
+            </>}
+          </div>
+        </SettingGroup>
+
+      </>}
     </div>
   );
 }
@@ -310,18 +317,13 @@ function SettingRow({
   children: React.ReactNode;
 }) {
   return (
-    <div className="flex items-center justify-between gap-4 px-4 py-3.5">
-      <label className="shrink-0 text-sm font-medium text-[var(--text-secondary)]">
-        {label}
-      </label>
-      <div className="min-w-0 max-w-[320px] flex-1">{children}</div>
+    <div className="setting-row" role="group" aria-label={label}>
+      <span className="text-sm font-medium text-[var(--text-secondary)]">{label}</span>
+      <div className="min-w-0">{children}</div>
     </div>
   );
 }
 
-/* ------------------------------------------------------------------ */
-/*  About tab                                                          */
-/* ------------------------------------------------------------------ */
 export default function SettingsPage({
   theme,
   setTheme,
@@ -341,7 +343,6 @@ export default function SettingsPage({
 
   // Page title mapping
   const titles: Record<string, string> = {
-    general: t("settings.title.general"),
     mailbox: t("settings.title.mailbox"),
     sms: t("settings.title.sms"),
     proxy: t("settings.title.proxy"),
@@ -350,12 +351,10 @@ export default function SettingsPage({
 
   return (
     <div className="mx-auto max-w-4xl">
-      <h1 className="mb-6 text-xl font-semibold text-[var(--text-primary)]">
-        {titles[tab] || t("settings.title.fallback")}
-      </h1>
+      {isConfigTab && <h1 className="mb-5 font-semibold">{titles[tab]}</h1>}
 
       {tab === "general" && <GeneralTab theme={theme} setTheme={setTheme} />}
-      {isConfigTab && <Settings providerType={tab as "mailbox" | "sms" | "proxy" | "push"} />}
+      {isConfigTab && <Settings key={tab} providerType={tab as "mailbox" | "sms" | "proxy" | "push"} />}
     </div>
   );
 }

@@ -570,7 +570,7 @@ export default function ProviderCards({ providerType, catalog, settings, onReloa
 
     return (
       <div key={key}>
-        <div className="flex flex-col items-stretch gap-3 rounded-lg border border-[var(--border)] bg-[var(--bg-card)] px-4 py-3 sm:flex-row sm:items-center">
+        <div className="flex flex-col items-stretch gap-3 rounded-xl border border-[var(--border)] bg-[var(--bg-card)] px-4 py-4 shadow-[var(--shadow-soft)] lg:flex-row lg:items-center">
           {/* Left: name + desc + badge */}
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
@@ -585,35 +585,27 @@ export default function ProviderCards({ providerType, catalog, settings, onReloa
 
           {/* Right: actions */}
           <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5 sm:shrink-0 sm:gap-2">
-            {provider.provider_type === 'mailbox_connection' && key === 'kaikaimai' && (
+            {providerType === 'mailbox' && provider.provider_type === 'mailbox_connection' && key === 'kaikaimai' && (
               <KaikaiMailExport
                 configured={Boolean(setting?.auth.kaikaimai_api_key?.trim())}
                 poolFile={setting?.config?.kaikaimai_pool_file?.trim() || ''}
               />
             )}
-            <button
-              onClick={() => setEditTarget({ provider, setting: setting || null })}
-              disabled={!canEdit}
-              className={`table-action-btn ${!canEdit ? 'opacity-30 cursor-not-allowed' : ''}`}
-            >
-              <Pencil className="h-3 w-3 mr-1" /> {t('providers.edit')}
-            </button>
-
-            <button
-              onClick={() => isConfigured ? handleTestInline(provider) : undefined}
-              disabled={!isConfigured || testingKeys[key]}
-              className={`table-action-btn ${!isConfigured ? 'opacity-30 cursor-not-allowed' : ''}`}
-            >
-              <FlaskConical className="h-3 w-3 mr-1" /> {testingKeys[key] ? t('providers.testing') : t('providers.test')}
-            </button>
-
-            <button
-              onClick={() => isEnabled && !isDefault ? handleSetDefault(provider) : undefined}
-              disabled={!isEnabled || isDefault || loading[key]}
-              className={`table-action-btn ${(!isEnabled || isDefault) ? 'opacity-30 cursor-not-allowed' : ''}`}
-            >
-              {isDefault ? t('providers.defaultDone') : t('providers.setDefault')}
-            </button>
+            {canEdit && (
+              <button onClick={() => setEditTarget({ provider, setting: setting || null })} className="table-action-btn">
+                <Pencil className="h-3 w-3 mr-1" /> {t('providers.edit')}
+              </button>
+            )}
+            {isConfigured && (
+              <button onClick={() => handleTestInline(provider)} disabled={testingKeys[key]} className="table-action-btn">
+                <FlaskConical className="h-3 w-3 mr-1" /> {testingKeys[key] ? t('providers.testing') : t('providers.test')}
+              </button>
+            )}
+            {isEnabled && !isDefault && (
+              <button onClick={() => handleSetDefault(provider)} disabled={loading[key]} className="table-action-btn">
+                {t('providers.setDefault')}
+              </button>
+            )}
 
             {allowDelete && (
               <button

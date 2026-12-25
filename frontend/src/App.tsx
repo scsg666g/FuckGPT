@@ -1,21 +1,18 @@
 import {
   BrowserRouter,
   NavLink,
+  Link,
   Route,
   Routes,
   useLocation,
 } from "react-router-dom";
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import * as Dialog from "@radix-ui/react-dialog";
 import { getAuthToken, setAuthToken, API, cn } from "@/lib/utils";
 import { I18nProvider, useI18n } from "@/lib/i18n-context";
 import type { TranslationKey } from "@/lib/i18n";
 import Dashboard from "@/pages/Dashboard";
-import Accounts from "@/pages/Accounts";
-import MailboxResources from "@/pages/MailboxResources";
-import TaskHistory from "@/pages/TaskHistory";
-import Workflows from "@/pages/Workflows";
-import SettingsPage from "@/pages/SettingsPage";
-import KakaoPipeline from "@/pages/KakaoPipeline";
+import brandIcon from "./brand.svg";
 import UpdateBanner from "@/components/UpdateBanner";
 import WelcomeDialog from "@/components/WelcomeDialog";
 import {
@@ -32,17 +29,24 @@ import {
   PanelLeftClose,
   PanelLeft,
   ScanLine,
+  ChevronRight,
+  Menu,
+  X,
+  MessagesSquare,
 } from "lucide-react";
 
-/* ------------------------------------------------------------------ */
-/*  Sidebar                                                            */
-/* ------------------------------------------------------------------ */
+const Accounts = lazy(() => import("@/pages/Accounts"));
+const MailboxResources = lazy(() => import("@/pages/MailboxResources"));
+const TaskHistory = lazy(() => import("@/pages/TaskHistory"));
+const Workflows = lazy(() => import("@/pages/Workflows"));
+const SettingsPage = lazy(() => import("@/pages/SettingsPage"));
+const KakaoPipeline = lazy(() => import("@/pages/KakaoPipeline"));
 
 type NavItem = {
   path: string;
   labelKey?: TranslationKey;
   label?: string;
-  icon: any;
+  icon: typeof Users;
   exact?: boolean;
 };
 
@@ -64,197 +68,97 @@ const NAV_ITEMS: NavItem[] = [
   { path: "/settings", labelKey: "nav.settings", icon: SettingsIcon },
 ];
 
-const SHELL_CONTENT_WIDTH = {
-  standard: "max-w-6xl",
-  workspace: "max-w-[1680px]",
-} as const;
+const NAV_GROUPS = [
+  { title: "nav.workspace", paths: ["/", "/accounts/chatgpt", "/mailboxes"] },
+  { title: "nav.activity", paths: ["/tasks", "/workflows", "/kakao-pipeline"] },
+  { title: "nav.system", paths: ["/settings"] },
+] as const;
 
-const WORKSPACE_ROUTE_PREFIXES = [
-  "/",
-  "/accounts",
-  "/kakao-pipeline",
-  "/mailboxes",
-  "/tasks",
-  "/workflows",
-];
-
-function getShellContentWidth(pathname: string) {
-  const isWorkspace = WORKSPACE_ROUTE_PREFIXES.some(
-    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
+function Brand() {
+  return (
+    <div className="brand">
+      <img src={brandIcon} alt="" width="32" height="32" />
+      <span>FuckGPT</span>
+    </div>
   );
-  return isWorkspace
-    ? SHELL_CONTENT_WIDTH.workspace
-    : SHELL_CONTENT_WIDTH.standard;
 }
 
-function Sidebar({
-  theme,
-  toggleTheme,
-  collapsed,
-  setCollapsed,
-}: {
-  theme: string;
-  toggleTheme: () => void;
-  collapsed: boolean;
-  setCollapsed: (v: boolean) => void;
-}) {
-  const { t, toggleLanguage } = useI18n();
-  const location = useLocation();
-  const isSettings = location.pathname === "/settings";
-  const currentTab = new URLSearchParams(location.search).get("tab") || "general";
-
-  const navLinkClass = (active: boolean) =>
-    cn(
-      "group flex items-center gap-3 rounded-lg px-3 py-2 text-[13px] font-medium transition-colors",
-      active
-        ? "bg-[var(--accent-soft)] text-[var(--text-primary)]"
-        : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]",
-      collapsed && "justify-center px-0",
-    );
-
-  const iconClass = (active: boolean) =>
-    cn(
-      "h-[18px] w-[18px] shrink-0",
-      active
-        ? "text-[var(--accent)]"
-        : "text-[var(--text-muted)] group-hover:text-[var(--text-secondary)]",
-    );
-
+function SettingsLinks() {
+  const { t } = useI18n();
+  const { search } = useLocation();
+  const tab = new URLSearchParams(search).get("tab");
+  const currentTab = SETTINGS_NAV_ITEMS.find(item => item.hash === tab)?.hash || "general";
   return (
-    <aside
-      className={cn(
-        "flex h-screen flex-col border-r border-[var(--border)] bg-[var(--bg-surface)] transition-[width] duration-200 max-[720px]:h-auto max-[720px]:w-full max-[720px]:border-b max-[720px]:border-r-0 max-[720px]:transition-none",
-        collapsed ? "w-16" : "w-[220px]",
-      )}
-    >
-      {/* Header */}
-      <div
-        className={cn(
-          "flex h-12 shrink-0 items-center border-b border-[var(--border)] px-3 max-[720px]:hidden",
-          collapsed && "justify-center",
-        )}
-      >
-        {!collapsed && (
-          <div className="flex items-center gap-2.5 min-w-0 flex-1">
-            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-[11px] font-bold text-white">
-              F
-            </div>
-            <span className="truncate text-sm font-semibold text-[var(--text-primary)]">
-              FuckGPT
-            </span>
-          </div>
-        )}
-        {collapsed && (
-          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent)] text-[11px] font-bold text-white">
-            F
-          </div>
-        )}
+    <nav className="settings-links" aria-label={t("nav.settings")}>
+      {SETTINGS_NAV_ITEMS.map(item => (
+        <Link key={item.hash} to={`/settings?tab=${item.hash}`}
+          aria-current={currentTab === item.hash ? "page" : undefined}>
+          {t(item.labelKey)}
+        </Link>
+      ))}
+    </nav>
+  );
+}
+
+function Sidebar({ compact = false, mobile = false }: { compact?: boolean; mobile?: boolean }) {
+  const { t } = useI18n();
+  const { pathname } = useLocation();
+  return (
+    <aside className={cn("sidebar", compact && "compact")}>
+      <div className="flex items-center justify-between">
+        <Brand />
+        {mobile && <Dialog.Close className="icon-control mr-3" aria-label={t("welcome.close")}><X /></Dialog.Close>}
       </div>
-
-      {/* Nav */}
-      <nav className="flex-1 overflow-y-auto px-2 py-3 space-y-0.5 max-[720px]:flex max-[720px]:flex-none max-[720px]:gap-1 max-[720px]:overflow-x-auto max-[720px]:overflow-y-hidden max-[720px]:py-2 max-[720px]:space-y-0">
-        {NAV_ITEMS.map(({ path, labelKey, label: itemLabel, icon: Icon, exact }) => {
-          const active = exact
-            ? location.pathname === path
-            : location.pathname.startsWith(path);
-          const label = itemLabel || (labelKey ? t(labelKey) : path);
-          return (
-            <NavLink
-              key={path}
-              to={path}
-              end={exact}
-              className={navLinkClass(active)}
-              title={collapsed ? label : undefined}
-            >
-              <Icon className={iconClass(active)} />
-              {!collapsed && <span>{label}</span>}
-            </NavLink>
-          );
-        })}
-        {!collapsed && isSettings && (
-          <div className="ml-[21px] mt-0.5 space-y-px border-l border-[var(--border)] pl-3">
-            {SETTINGS_NAV_ITEMS.map((item) => {
-              const active = currentTab === item.hash;
-              return (
-                <NavLink
-                  key={item.hash}
-                  to={`/settings?tab=${item.hash}`}
-                  className={cn(
-                    "relative block rounded-md px-2.5 py-1.5 text-[13px] transition-colors",
-                    active
-                      ? "text-[var(--accent)] font-medium bg-[var(--accent-soft)]"
-                      : "text-[var(--text-muted)] hover:text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]",
-                  )}
-                >
-                  {active && (
-                    <span className="absolute -left-[13.5px] top-1/2 h-4 w-[2px] -translate-y-1/2 rounded-full bg-[var(--accent)]" />
-                  )}
-                  {t(item.labelKey)}
-                </NavLink>
-              );
-            })}
-          </div>
-        )}
-      </nav>
-
-      {/* Footer */}
-      <div className="shrink-0 border-t border-[var(--border)] px-2 py-1.5 flex items-center gap-1 max-[720px]:hidden">
-        <button
-          onClick={toggleTheme}
-          className={cn(
-            "flex items-center justify-center rounded-md p-2 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]",
-          )}
-          title={
-            theme === "light"
-              ? t("sidebar.theme.toDark")
-              : theme === "dark"
-                ? t("sidebar.theme.toLight")
-                : t("sidebar.theme.followSystem")
-          }
-        >
-          {theme === "light" ? (
-            <Moon className="h-4 w-4" />
-          ) : theme === "system" ? (
-            <Monitor className="h-4 w-4" />
-          ) : (
-            <Sun className="h-4 w-4" />
-          )}
-        </button>
-        {!collapsed && (
-          <span className="flex-1 text-[12px] text-[var(--text-muted)]">
-            {theme === "light"
-              ? t("sidebar.theme.light")
-              : theme === "dark"
-                ? t("sidebar.theme.dark")
-                : t("sidebar.theme.system")}
-          </span>
-        )}
-        <button
-          onClick={toggleLanguage}
-          className="flex items-center justify-center rounded-md p-2 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]"
-          title={t("sidebar.languageToggle")}
-        >
-          <Languages className="h-4 w-4" />
-        </button>
-        <button
-          onClick={() => setCollapsed(!collapsed)}
-          className="flex items-center justify-center rounded-md p-2 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]"
-          title={collapsed ? t("sidebar.expand") : t("sidebar.collapse")}
-        >
-          {collapsed ? (
-            <PanelLeft className="h-4 w-4" />
-          ) : (
-            <PanelLeftClose className="h-4 w-4" />
-          )}
-        </button>
+      <div className="sidebar-scroll">
+        {NAV_GROUPS.map(group => (
+          <section key={group.title}>
+            <h2>{t(group.title)}</h2>
+            <nav aria-label={t(group.title)}>
+              {group.paths.map(path => {
+                const item = NAV_ITEMS.find(entry => entry.path === path)!;
+                const label = item.labelKey ? t(item.labelKey) : item.label;
+                return (
+                  <NavLink key={path} to={path} end={item.exact} title={compact ? label : undefined}
+                    aria-label={label} className="sidebar-link">
+                    <item.icon size={18} />
+                    <span>{label}</span>
+                  </NavLink>
+                );
+              })}
+            </nav>
+            {!compact && group.title === "nav.system" && pathname === "/settings" && <SettingsLinks />}
+          </section>
+        ))}
       </div>
     </aside>
   );
 }
 
-/* ------------------------------------------------------------------ */
-/*  Shell                                                              */
-/* ------------------------------------------------------------------ */
+function MobileNavigation() {
+  const { t } = useI18n();
+  const [drawer, setDrawer] = useState(false);
+
+  useEffect(() => {
+    const wide = matchMedia("(min-width: 768px)");
+    const close = () => setDrawer(false);
+    wide.addEventListener("change", close);
+    return () => wide.removeEventListener("change", close);
+  }, []);
+
+  return (
+    <Dialog.Root open={drawer} onOpenChange={setDrawer}>
+      <Dialog.Trigger className="icon-control md:hidden" title={t("sidebar.expand")}><Menu /></Dialog.Trigger>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-slate-950/45" />
+        <Dialog.Content className="fixed inset-y-0 left-0 z-50 outline-none" aria-describedby={undefined}
+          onClick={event => { if ((event.target as Element).closest("a")) setDrawer(false); }}>
+          <Dialog.Title className="sr-only">{t("nav.workspace")}</Dialog.Title>
+          <Sidebar mobile />
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
 
 function Shell({
   theme,
@@ -274,34 +178,70 @@ function Shell({
     localStorage.setItem("sidebar-collapsed", String(collapsed));
   }, [collapsed]);
 
-  const contentWidthClass = getShellContentWidth(location.pathname);
+  const { t, toggleLanguage } = useI18n();
+  const main = useRef<HTMLElement>(null);
+  const group = NAV_GROUPS.find(({ paths }) => paths.some(path => path === location.pathname));
+  const page = NAV_ITEMS.find(item => item.path === location.pathname);
+  const isSettings = location.pathname === "/settings";
+  const settingsSearch = isSettings ? location.search : "";
+  const pageTitle = page?.labelKey ? t(page.labelKey) : page?.label;
+
+  useEffect(() => {
+    document.title = pageTitle ? `${pageTitle} · FuckGPT` : "FuckGPT";
+  }, [pageTitle]);
+
+  useEffect(() => {
+    main.current?.scrollTo(0, 0);
+  }, [location.pathname, settingsSearch]);
 
   return (
-    <div className="flex h-screen overflow-hidden bg-[var(--bg-base)] max-[720px]:flex-col">
-      <WelcomeDialog />
-      <Sidebar
-        theme={theme}
-        toggleTheme={toggleTheme}
-        collapsed={collapsed}
-        setCollapsed={setCollapsed}
-      />
-      <main className="min-w-0 flex-1 overflow-y-auto">
-        <div className={cn("mx-auto px-6 py-6 max-[720px]:px-3 max-[720px]:py-4 lg:px-8", contentWidthClass)}>
-          <UpdateBanner />
-          <Routes>
-            <Route path="/" element={<Dashboard />} />
-            <Route path="/accounts/chatgpt" element={<Accounts />} />
-            <Route path="/kakao-pipeline" element={<KakaoPipeline />} />
-            <Route path="/mailboxes" element={<MailboxResources />} />
-            <Route path="/tasks" element={<TaskHistory />} />
-            <Route path="/workflows" element={<Workflows />} />
-            <Route
-              path="/settings"
-              element={<SettingsPage theme={theme} setTheme={setTheme} />}
-            />
-          </Routes>
-        </div>
-      </main>
+    <div className="flex h-dvh overflow-hidden">
+      <div className="hidden md:block"><Sidebar compact={collapsed} /></div>
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="topbar">
+          <MobileNavigation key={location.key} />
+          <button className="icon-control max-md:hidden" onClick={() => setCollapsed(!collapsed)}
+            aria-expanded={!collapsed} title={collapsed ? t("sidebar.expand") : t("sidebar.collapse")}>
+            {collapsed ? <PanelLeft /> : <PanelLeftClose />}
+          </button>
+          <div className="mx-2 flex min-w-0 items-center gap-2 text-[13px]">
+            {group && <span className="hidden items-center gap-2 text-[var(--text-muted)] sm:flex">
+              {t(group.title)} <ChevronRight size={14} />
+            </span>}
+            <span className="truncate font-medium">{pageTitle}</span>
+          </div>
+          <div className="ml-auto flex items-center gap-1">
+            <WelcomeDialog>
+              <button className="icon-control" title={t("nav.community")}><MessagesSquare /></button>
+            </WelcomeDialog>
+            <button className="icon-control" onClick={toggleLanguage} title={t("sidebar.languageToggle")}><Languages /></button>
+            <button className="icon-control" onClick={toggleTheme}
+              title={theme === "light" ? t("sidebar.theme.followSystem") : theme === "dark" ? t("sidebar.theme.toLight") : t("sidebar.theme.toDark")}>
+              {theme === "light" ? <Monitor /> : theme === "dark" ? <Sun /> : <Moon />}
+            </button>
+          </div>
+        </header>
+        <main ref={main} className="min-h-0 flex-1 overflow-auto">
+          <div className={cn("workspace", isSettings || location.pathname === "/" ? "max-w-6xl" : "max-w-[1680px]")}>
+            {isSettings && <div className={collapsed ? "" : "md:hidden"}><SettingsLinks /></div>}
+            <UpdateBanner />
+            <Suspense fallback={<p role="status" className="text-sm text-[var(--text-muted)]">{t("common.loading")}</p>}>
+              <Routes>
+                <Route path="/" element={<Dashboard />} />
+                <Route path="/accounts/chatgpt" element={<Accounts />} />
+                <Route path="/kakao-pipeline" element={<KakaoPipeline />} />
+                <Route path="/mailboxes" element={<MailboxResources />} />
+                <Route path="/tasks" element={<TaskHistory />} />
+                <Route path="/workflows" element={<Workflows />} />
+                <Route
+                  path="/settings"
+                  element={<SettingsPage theme={theme} setTheme={setTheme} />}
+                />
+              </Routes>
+            </Suspense>
+          </div>
+        </main>
+      </div>
     </div>
   );
 }
@@ -346,14 +286,7 @@ function LoginScreen({ onLogin }: { onLogin: (token: string) => void }) {
         onSubmit={submit}
         className="w-80 space-y-4 rounded-xl border border-[var(--border)] bg-[var(--bg-card)] p-6"
       >
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--accent)] text-sm font-bold text-white">
-            F
-          </div>
-          <h1 className="text-base font-semibold text-[var(--text-primary)]">
-            FuckGPT
-          </h1>
-        </div>
+        <Brand />
         <p className="text-sm text-[var(--text-muted)]">{t("login.prompt")}</p>
         <input
           type="password"

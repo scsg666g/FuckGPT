@@ -49,6 +49,11 @@ const ZH_MESSAGES = {
   "common.standby": "待命",
 
   "nav.dashboard": "总览",
+  "dashboard.error": "统计加载失败，请点击刷新重试。",
+  "nav.workspace": "工作空间",
+  "nav.activity": "任务管理",
+  "nav.system": "系统",
+  "nav.community": "社区交流",
   "nav.chatgptAccounts": "ChatGPT 账号",
   "nav.mailboxResources": "邮箱资源",
   "nav.tasks": "任务记录",
@@ -91,6 +96,8 @@ const ZH_MESSAGES = {
   "update.publishedAt": "发布于 {date}",
 
   "settings.title.general": "通用设置",
+  "settings.loadError": "无法加载设置，请刷新页面。",
+  "settings.saveError": "保存失败，请重试。",
   "settings.title.register": "注册策略",
   "settings.title.mailbox": "邮箱服务",
   "settings.title.mailboxResources": "邮箱资源",
@@ -636,6 +643,11 @@ const EN_MESSAGES: Record<TranslationKey, string> = {
   "common.standby": "Standby",
 
   "nav.dashboard": "Dashboard",
+  "dashboard.error": "Unable to load statistics. Refresh to try again.",
+  "nav.workspace": "Workspace",
+  "nav.activity": "Activity",
+  "nav.system": "System",
+  "nav.community": "Community",
   "nav.chatgptAccounts": "ChatGPT Accounts",
   "nav.mailboxResources": "Mailbox Resources",
   "nav.tasks": "Task History",
@@ -678,6 +690,8 @@ const EN_MESSAGES: Record<TranslationKey, string> = {
   "update.publishedAt": "Published on {date}",
 
   "settings.title.general": "General Settings",
+  "settings.loadError": "Unable to load settings. Refresh this page.",
+  "settings.saveError": "Could not save settings. Please try again.",
   "settings.title.register": "Registration",
   "settings.title.mailbox": "Mailbox Services",
   "settings.title.mailboxResources": "Mailbox Resources",

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Eye, ListChecks, RefreshCw, Square, Trash2, X } from "lucide-react";
+import { Eye, RefreshCw, Square, Trash2, X } from "lucide-react";
 
 import { TaskLogPanel } from "@/components/tasks/TaskLogPanel";
 import { Badge } from "@/components/ui/badge";
@@ -103,6 +103,7 @@ export default function TaskHistory() {
   const [total, setTotal] = useState(0);
   const [running, setRunning] = useState(0);
   const [offset, setOffset] = useState(0);
+  const tableScroll = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState("");
   const [platform, setPlatform] = useState("");
   const [type, setType] = useState("");
@@ -118,6 +119,10 @@ export default function TaskHistory() {
   const [notice, setNotice] = useState("");
   const selectionRequest = useRef<AbortController | null>(null);
   const filters = new URLSearchParams({ status, platform, type }).toString();
+  useEffect(() => {
+    tableScroll.current?.scrollTo(0, 0);
+  }, [offset, filters]);
+
   const busy = loading || selecting || deleting || Boolean(terminatingId);
   const pageIds = items.filter(task => isTerminalTaskStatus(task.status)).map(task => task.id);
   const checked = pageIds.filter(id => selected.has(id)).length;
@@ -250,9 +255,10 @@ export default function TaskHistory() {
           <h1 className="text-xl font-semibold text-[var(--text-primary)]">
             {t("taskHistory.title")}
           </h1>
-          <p className="mt-1 text-sm text-[var(--text-muted)]">
-            {t("taskHistory.subtitle")}
-          </p>
+          <div className="mt-1.5 flex flex-wrap items-center gap-4 text-[13px] text-[var(--text-muted)]">
+            <span>{t("taskHistory.metric.total")} <strong className="text-[var(--text-primary)]">{total}</strong></span>
+            <span>{t("taskHistory.metric.running")} <strong className="text-[var(--text-accent)]">{running}</strong></span>
+          </div>
         </div>
         <div className="flex items-center gap-3">
           <span role="status" className="text-xs text-[var(--text-muted)]">
@@ -265,36 +271,11 @@ export default function TaskHistory() {
         </div>
       </div>
 
-      <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
-        <div className="rounded-lg border border-[var(--border-soft)] bg-[var(--bg-pane)]/45 px-3 py-3">
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <p className="text-[11px] tracking-[0.16em] text-[var(--text-muted)]">
-                {t("taskHistory.metric.total")}
-              </p>
-              <p className="mt-1 text-xl font-semibold text-[var(--text-primary)]">
-                {total}
-              </p>
-            </div>
-            <div className="flex h-9 w-9 items-center justify-center rounded-md border border-[var(--border-soft)] bg-[var(--chip-bg)]">
-              <ListChecks className="h-4.5 w-4.5 text-[var(--text-accent)]" />
-            </div>
-          </div>
-        </div>
-        <div className="rounded-lg border border-[var(--border-soft)] bg-[var(--bg-pane)]/45 px-3 py-3">
-          <p className="text-[11px] tracking-[0.16em] text-[var(--text-muted)]">
-            {t("taskHistory.metric.running")}
-          </p>
-          <p className="mt-1 text-xl font-semibold text-[var(--text-primary)]">
-            {running}
-          </p>
-        </div>
-      </div>
-
-      <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-card)]">
-        <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] px-3 py-3">
+      <div className="record-panel rounded-xl border border-[var(--border)] bg-[var(--bg-card)] shadow-[var(--shadow-soft)]">
+        <div className="record-tools">
           <select
-            className="control-surface control-surface-compact w-auto! min-w-36"
+            className="control-surface control-surface-compact w-auto! min-w-32 max-sm:flex-1"
+            aria-label={t("taskHistory.allStatuses")}
             value={status}
             disabled={deleting}
             onChange={(event) => {
@@ -309,7 +290,8 @@ export default function TaskHistory() {
             ))}
           </select>
           <select
-            className="control-surface control-surface-compact w-auto! min-w-36"
+            className="control-surface control-surface-compact w-auto! min-w-32 max-sm:flex-1"
+            aria-label={t("taskHistory.allTypes")}
             value={type}
             disabled={deleting}
             onChange={(event) => {
@@ -324,7 +306,8 @@ export default function TaskHistory() {
             ))}
           </select>
           <select
-            className="control-surface control-surface-compact w-auto! min-w-36"
+            className="control-surface control-surface-compact w-auto! min-w-32 max-sm:flex-1"
+            aria-label={t("taskHistory.allPlatforms")}
             value={platform}
             disabled={deleting}
             onChange={(event) => {
@@ -346,7 +329,7 @@ export default function TaskHistory() {
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] px-3 py-2">
+        <div className={cn("record-tools", selected.size > 0 && "bg-[var(--accent-soft)]")}>
           <Button variant="outline" size="sm" disabled={busy || !pageIds.length}
             onClick={() => toggleIds(pageIds, pageSelected)}>
             {t(pageSelected ? "records.unselectPage" : "accounts.selectPage")}
@@ -361,11 +344,11 @@ export default function TaskHistory() {
             </Button>
           )}
           <span className="text-xs text-[var(--text-muted)]">{t("taskHistory.finishedOnly")}</span>
-          <Button variant="outline" size="sm" className="ml-auto text-red-500" disabled={busy || !selected.size}
+          {selected.size > 0 && <Button variant="outline" size="sm" className="ml-auto text-red-500" disabled={busy}
             onClick={() => deleteRecords([...selected])}>
             <Trash2 className="mr-1.5 h-3.5 w-3.5" />
             {deleting ? t("common.deleting") : t("records.delete", { count: selected.size })}
-          </Button>
+          </Button>}
         </div>
         {notice && <p role="status" className="px-3 py-2 text-xs text-[var(--text-secondary)]">{notice}</p>}
         {error && (
@@ -374,8 +357,8 @@ export default function TaskHistory() {
           </div>
         )}
 
-        <div className="glass-table-wrap">
-          <table className="w-full min-w-[900px] text-sm">
+        <div ref={tableScroll} className="glass-table-wrap">
+          <table className="task-table w-full min-w-[900px] text-sm">
             <thead>
               <tr className="border-b border-[var(--border)] text-[var(--text-muted)]">
                 <th className="w-10 px-3 py-2 text-left">
@@ -404,33 +387,28 @@ export default function TaskHistory() {
                     className={cn("border-b border-[var(--border-soft)] hover:bg-[var(--bg-hover)]",
                       selected.has(task.id) && "bg-[var(--accent-soft)]")}
                   >
-                    <td className="px-3 py-3 align-top">
+                    <td className="px-3 py-3 align-middle">
                       <input type="checkbox" className="checkbox-accent" aria-label={task.id}
                         checked={selected.has(task.id)} disabled={busy || !finished}
                         onChange={() => toggleIds([task.id], selected.has(task.id))} />
                     </td>
-                    <td className="px-3 py-3 align-top">
+                    <td className="px-3 py-3 align-middle">
                       <div className="max-w-[220px] truncate font-mono text-xs text-[var(--text-secondary)]">
                         {task.id}
                       </div>
-                      {task.error && (
-                        <div className="mt-1 max-w-[220px] truncate text-xs text-red-400">
-                          {task.error}
-                        </div>
-                      )}
                     </td>
-                    <td className="px-3 py-3 align-top text-[var(--text-secondary)]">
+                    <td className="px-3 py-3 align-middle text-[var(--text-secondary)]">
                       {taskTypeLabel(task.type, t)}
                     </td>
-                    <td className="px-3 py-3 align-top text-[var(--text-secondary)]">
+                    <td className="px-3 py-3 align-middle text-[var(--text-secondary)]">
                       {task.platform || "-"}
                     </td>
-                    <td className="px-3 py-3 align-top">
+                    <td className="px-3 py-3 align-middle">
                       <Badge variant={TASK_STATUS_VARIANTS[task.status] || "secondary"}>
                         {getTaskStatusText(task.status, language)}
                       </Badge>
                     </td>
-                    <td className="px-3 py-3 align-top">
+                    <td className="px-3 py-3 align-middle">
                       <div className="min-w-32">
                         <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
                           <span>{task.progress_detail?.label || task.progress || "0/0"}</span>
@@ -441,13 +419,13 @@ export default function TaskHistory() {
                         </div>
                       </div>
                     </td>
-                    <td className="px-3 py-3 align-top text-[var(--text-secondary)]">
-                      {task.success} / {task.error_count}
+                    <td className="px-3 py-3 align-middle text-[var(--text-secondary)]">
+                      <span className="mobile-field">{t("taskHistory.successFailure")} </span>{task.success} / {task.error_count}
                     </td>
-                    <td className="px-3 py-3 align-top text-xs text-[var(--text-muted)]">
+                    <td className="px-3 py-3 align-middle text-xs text-[var(--text-muted)]">
                       {formatMaybeDate(task.created_at, language)}
                     </td>
-                    <td className="px-3 py-3 align-top">
+                    <td className="px-3 py-3 align-middle">
                       <div className="flex justify-end gap-2">
                         <Button
                           variant="outline"
@@ -495,7 +473,7 @@ export default function TaskHistory() {
           <div className="empty-state-panel m-3">{t("common.loading")}</div>
         )}
 
-        <div className="flex items-center justify-between gap-3 border-t border-[var(--border)] px-3 py-3 text-xs text-[var(--text-muted)]">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border)] px-3 py-3 text-xs text-[var(--text-muted)]">
           <span>
             {t("taskHistory.page", { current: currentPage, total: pages })}
           </span>

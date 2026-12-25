@@ -2226,7 +2226,7 @@ export default function KakaoPipeline() {
           aria-live="polite"
           onClick={() => setToast(null)}
           className={cn(
-            'fixed right-5 top-5 z-[70] flex max-w-md items-center gap-2 rounded-lg border px-4 py-3 text-left text-sm shadow-[var(--shadow-hard)]',
+            'fixed right-5 bottom-5 z-[70] flex max-w-[min(28rem,90vw)] break-words items-center gap-2 rounded-lg border px-4 py-3 text-left text-sm shadow-[var(--shadow-hard)]',
             toast.type === 'success'
               ? 'border-emerald-500/30 bg-[var(--bg-card)] text-emerald-500'
               : toast.type === 'warning'
@@ -2265,7 +2265,7 @@ export default function KakaoPipeline() {
         <SettingsPanel settings={settings} onClose={() => setSettingsOpen(false)} onSaved={loadSettings} />
       )}
 
-      {settings && (
+      {settings && settingsOpen && (
         <div className="flex flex-wrap items-center gap-x-6 gap-y-2 border-y border-[var(--border)] py-3 text-xs">
           <div className="flex items-center gap-2">
             <span className={cn('h-2 w-2 rounded-full', settings.supplier.has_cdk ? 'bg-emerald-500' : 'bg-amber-500')} />
@@ -2291,7 +2291,7 @@ export default function KakaoPipeline() {
               {settings.account_proxy.mode === 'proxy_service'
                 ? '代理服务'
                 : settings.account_proxy.mode === 'manual'
-                  ? `手动代理 ${settings.account_proxy.preview}`
+                  ? '手动代理'
                   : '直连'}
             </span>
           </div>

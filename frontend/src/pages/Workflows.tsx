@@ -1515,10 +1515,10 @@ export default function Workflows() {
             tone={running > 0 ? 'accent' : 'muted'}
           />
           <WorkflowStatChip label={t('workflows.metric.batches')} value={batchTotal} />
-          <WorkflowStatChip
+          {selectedDefinition && <WorkflowStatChip
             label={t('workflows.metric.selected')}
-            value={selectedDefinition?.name || '-'}
-          />
+            value={selectedDefinition.name}
+          />}
         </div>
       </div>
 
@@ -1529,7 +1529,7 @@ export default function Workflows() {
       )}
 
       <div className="grid gap-4 2xl:grid-cols-[420px_minmax(0,1fr)]">
-        <div className="space-y-4 2xl:sticky 2xl:top-4 2xl:max-h-[calc(100vh-2rem)] 2xl:self-start 2xl:overflow-auto">
+        <div className="space-y-4 2xl:sticky 2xl:top-4 2xl:max-h-[calc(100dvh-6rem)] 2xl:self-start 2xl:overflow-auto">
           <WorkflowPanel>
             <WorkflowPanelHeader
               title={t('workflows.startTitle')}
@@ -1794,7 +1794,7 @@ export default function Workflows() {
           </WorkflowPanel>
         </div>
 
-        <div className="grid gap-4 xl:grid-cols-[minmax(420px,0.95fr)_minmax(480px,1.05fr)]">
+        <div className="grid gap-4 xl:grid-cols-2 2xl:grid-cols-1 min-[1720px]:grid-cols-2">
           <div className="space-y-4">
           <WorkflowPanel>
             <div className="border-b border-[var(--border)] px-4 py-3">
