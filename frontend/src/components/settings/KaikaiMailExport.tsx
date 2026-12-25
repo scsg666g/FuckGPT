@@ -1,10 +1,11 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
-import { Download, X } from 'lucide-react'
+import { Download, RefreshCw, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { apiDownload, apiFetch, triggerBrowserDownload } from '@/lib/utils'
 
 type AccountType = 'child' | 'mother'
+type Inventory = Record<AccountType, number>
 type ExportResult = { id: string; status: string; actual_count: number; charged_cents: number }
 type Attempt = { request_id: string; account_type: AccountType; count: number; split_alias?: boolean; result?: ExportResult }
 
@@ -49,6 +50,71 @@ function restoreAttempt(): Attempt | null {
   } catch {
     return null
   }
+}
+
+function AccountTypePicker({ selected, onChange, disabled }: {
+  selected: AccountType
+  onChange: (value: AccountType) => void
+  disabled: boolean
+}) {
+  const [inventory, setInventory] = useState<Inventory | null>(null)
+  const [error, setError] = useState('')
+  const [refresh, setRefresh] = useState(0)
+  const loading = !inventory && !error
+
+  useEffect(() => {
+    const controller = new AbortController()
+    apiFetch('/kaikaimail/inventory', { signal: controller.signal, cache: 'no-store' })
+      .then(counts => {
+        if (!controller.signal.aborted) setInventory(counts)
+      })
+      .catch(err => {
+        if (!controller.signal.aborted) setError(errorMessage(err))
+      })
+    return () => controller.abort()
+  }, [refresh])
+
+  function refreshInventory() {
+    setInventory(null)
+    setError('')
+    setRefresh(value => value + 1)
+  }
+
+  return (
+    <fieldset className="min-w-0 text-sm">
+      <legend className="w-full">
+        <span className="flex flex-wrap items-center justify-between gap-2">
+          邮箱类型
+          <button type="button" className="table-action-btn" disabled={loading} onClick={refreshInventory}>
+            <RefreshCw className={`mr-1 h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
+            刷新库存
+          </button>
+        </span>
+      </legend>
+      <div className="mt-1.5 grid grid-cols-2 gap-2" aria-live="polite">
+        {accountTypes.map(({ value, label }) => (
+          <label key={value} className={`flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border px-3 py-2 has-disabled:opacity-60 ${selected === value
+            ? 'border-[var(--accent-edge)] bg-[var(--accent-soft)]'
+            : 'border-[var(--border)]'}`}>
+            <input
+              type="radio"
+              name="kaikaimail-account-type"
+              disabled={disabled}
+              value={value}
+              checked={selected === value}
+              onChange={() => onChange(value)}
+              className="accent-[var(--accent)]"
+            />
+            {label}
+            <span className="text-xs tabular-nums text-[var(--text-secondary)] sm:ml-5">
+              {inventory ? `可用 ${inventory[value].toLocaleString('zh-CN')} 个` : error ? '暂不可用' : '查询中…'}
+            </span>
+          </label>
+        ))}
+      </div>
+      {error && <p role="alert" className="mt-1.5 text-xs text-red-500">库存查询失败，{error}</p>}
+    </fieldset>
+  )
 }
 
 export default function KaikaiMailExport({ configured, poolFile }: { configured: boolean; poolFile: string }) {
@@ -176,26 +242,7 @@ export default function KaikaiMailExport({ configured, poolFile }: { configured:
               </div>
               <div className="space-y-4 overflow-y-auto px-5 py-4">
                 <Dialog.Description className="text-sm text-[var(--text-muted)]">子号每个 1 积分，母号每个 2 积分。</Dialog.Description>
-                <fieldset className="min-w-0 text-sm" disabled={Boolean(attempt)}>
-                  <legend>邮箱类型</legend>
-                  <div className="mt-1.5 grid grid-cols-2 gap-2">
-                    {accountTypes.map(({ value, label }) => (
-                      <label key={value} className={`flex items-center gap-2 rounded-lg border px-3 py-2 has-disabled:opacity-60 ${accountType === value
-                        ? 'border-[var(--accent-edge)] bg-[var(--accent-soft)]'
-                        : 'border-[var(--border)]'}`}>
-                        <input
-                          type="radio"
-                          name="kaikaimail-account-type"
-                          value={value}
-                          checked={accountType === value}
-                          onChange={() => setAccountType(value)}
-                          className="accent-[var(--accent)]"
-                        />
-                        {label}
-                      </label>
-                    ))}
-                  </div>
-                </fieldset>
+                <AccountTypePicker key={completedExportId} selected={accountType} onChange={setAccountType} disabled={Boolean(attempt)} />
                 <label className="block text-sm">
                   提取数量
                   <input className="control-surface mt-1.5" type="number" required min="1" max="20000" step="1" value={count}

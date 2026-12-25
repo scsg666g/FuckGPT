@@ -44,9 +44,9 @@ def request_kaikaimail(config: dict, method: str, path: str, **kwargs) -> httpx.
 def read_kaikaimail_json(response: httpx.Response, field: str) -> dict:
     if response.status_code in {401, 403}:
         raise KaikaiMailError("KaikaiMail 拒绝鉴权，请检查 API Key", 400)
-    if response.status_code == 409:
+    if response.status_code == 409 and field == "export":
         raise KaikaiMailError("KaikaiMail 可用积分不足", 409)
-    if response.status_code == 404:
+    if response.status_code == 404 and field == "export":
         raise KaikaiMailError("找不到提取任务，或文件已过期", 404)
     if not response.is_success:
         raise KaikaiMailError(f"KaikaiMail 返回 HTTP {response.status_code}")
