@@ -64,7 +64,7 @@ def _registration_failure_hint(reason: str) -> str:
     if "account_creation_failed" in lowered:
         return (
             "提示：OpenAI 拒绝为该邮箱域名创建账号，通常是一次性/临时邮箱域名被限制；"
-            "请更换可用邮箱域名，该邮箱多次失败后会自动进入待复核。"
+            "连续失败 2 次后会自动归档为“已废弃”，请更换可用邮箱域名。"
         )
     if "registration_disallowed" in lowered:
         return (
@@ -2013,6 +2013,7 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                 transient_mailbox = False
                 round_invalid_auth_step = False
                 round_mailbox_invalid = False
+                round_account_creation_failed = False
                 round_count_failure = True
                 released_allocation = ""
                 proxy_attempt = 1
@@ -2056,6 +2057,9 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                         round_mailbox_invalid = bool(
                             getattr(exc, "mailbox_invalid", False)
                         ) or "api 邮箱不可用" in round_failure.lower()
+                        round_account_creation_failed = (
+                            "account_creation_failed" in round_failure.lower()
+                        )
                         round_invalid_auth_step = (
                             "invalid_auth_step" in round_failure.lower()
                             or "获取 chatgpt session 失败" in round_failure.lower()
@@ -2110,6 +2114,15 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                                         outcome=ALLOCATION_FAILED,
                                         reason=round_failure or "invalid_auth_step",
                                         retry_limit=1,
+                                        cooldown_seconds=0,
+                                    )
+                                elif round_account_creation_failed:
+                                    # 域名被拒通常不可恢复，2 次失败后归档为已废弃。
+                                    lifecycle.release(
+                                        platform_allocation,
+                                        outcome=ALLOCATION_FAILED,
+                                        reason=round_failure or "account_creation_failed",
+                                        retry_limit=2,
                                         cooldown_seconds=0,
                                     )
                                 else:
@@ -2167,8 +2180,16 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                         + (f"；{failure_hint}" if failure_hint else "")
                         + (
                             "，已进入待复核并切换下一个邮箱后继续"
-                            if round_invalid_auth_step or round_mailbox_invalid
-                            else "，冷却结束或切换下一个邮箱后继续"
+                            if round_invalid_auth_step
+                            else (
+                                "，失效邮箱已归档并切换下一个邮箱后继续"
+                                if round_mailbox_invalid
+                                else (
+                                    "，连续失败 2 次后自动归档并切换下一个邮箱后继续"
+                                    if round_account_creation_failed
+                                    else "，冷却结束或切换下一个邮箱后继续"
+                                )
+                            )
                         ),
                         level="warning",
                     )

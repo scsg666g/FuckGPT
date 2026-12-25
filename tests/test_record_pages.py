@@ -368,3 +368,85 @@ def test_last_pool_row_can_be_deleted_without_invalidating_inventory(records, co
     assert configured_pool.read_bytes() == b""
     result = records.get("/mailboxes/resources?page=1").json()
     assert result["api_mailbox_pool"] == {"total": 0, "allocatable": 0}
+
+
+def test_resource_page_filters_review_category_and_includes_dead_archived(records):
+    with db.engine.begin() as conn:
+        conn.execute(text("UPDATE mailbox_resources SET metadata_json = :m WHERE id = 4"), {
+            "m": json.dumps({
+                "review_category": "consumed_login", "failure_code": "invalid_auth_step",
+                "failure_stage": "password", "recoverable": True, "recover_action": "login",
+                "review_reason": "invalid_auth_step",
+            }),
+        })
+        conn.execute(text("UPDATE mailbox_resources SET metadata_json = :m WHERE id = 2"), {
+            "m": json.dumps({
+                "review_category": "dead", "failure_code": "revoked",
+                "recoverable": False, "recover_action": "none",
+                "review_reason": "API 邮箱不可用: invalid_access",
+            }),
+        })
+    data = records.get(
+        "/mailboxes/resources?summary=true&page=1&status=all&category=consumed_login"
+    ).json()
+    assert data["total"] == 1
+    assert data["items"][0]["address"] == "box_4@example.org"
+    assert data["items"][0]["review_category"] == "consumed_login"
+    assert data["items"][0]["failure_code"] == "invalid_auth_step"
+    assert data["review_counts"] == {"consumed_login": 1, "dead": 1}
+
+    dead = records.get(
+        "/mailboxes/resources?summary=true&page=1&status=all&category=dead"
+    ).json()
+    assert dead["total"] == 1
+    assert dead["items"][0]["address"] == "box_2@example.org"
+    assert dead["items"][0]["status"] == "archived"
+    assert dead["items"][0]["review_category"] == "dead"
+
+    unfiltered = records.get("/mailboxes/resources?summary=true&page=1&status=all").json()
+    assert "box_2@example.org" not in [item["address"] for item in unfiltered["items"]]
+
+
+def test_validate_dead_endpoint_archives_revoked_mailbox(records, monkeypatch):
+    class FakeEntry:
+        email = "box_3@example.org"
+        key = "3"
+
+    class FakePool:
+        def _entries(self):
+            return [FakeEntry()]
+
+        def inventory(self):
+            return [FakeEntry()], [FakeEntry()]
+
+        def _request(self, entry):
+            error = RuntimeError("API 邮箱不可用: mailbox_invalid: invalid_access")
+            error.mailbox_invalid = True
+            raise error
+
+    monkeypatch.setattr(
+        mailboxes.ApiMailboxPool,
+        "from_config",
+        classmethod(lambda cls, config: FakePool()),
+    )
+    monkeypatch.setattr(
+        mailboxes.ProviderSettingsRepository,
+        "resolve_runtime_settings",
+        lambda self, *args, **kwargs: {},
+    )
+    resource_id = MailboxAllocationLifecycle.public_resource_id(3)
+    response = records.post("/mailboxes/resources/validate-dead", json={"ids": [resource_id]})
+    assert response.status_code == 200
+    assert response.json() == {
+        "checked": 1, "valid": 0, "archived": 1, "skipped": 0, "failed": 0, "errors": [],
+    }
+    with Session(db.engine) as session:
+        resource = session.get(db.MailboxResourceModel, 3)
+        assert resource.status == "archived"
+        metadata = resource.get_metadata()
+        assert metadata["review_category"] == "dead"
+        assert metadata["failure_code"] == "revoked"
+    dead = records.get(
+        "/mailboxes/resources?summary=true&page=1&status=all&category=dead"
+    ).json()
+    assert [item["address"] for item in dead["items"]] == ["box_3@example.org"]

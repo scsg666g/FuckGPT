@@ -94,8 +94,13 @@ def list_mailbox_resources(
     provider: str = "all",
     search: str = "",
     select_all: bool = False,
+    category: str = "all",
 ):
     store = _store()
+    try:
+        MailboxAllocationLifecycle().backfill_review_categories()
+    except Exception:
+        pass
     config = ProviderSettingsRepository().resolve_runtime_settings("mailbox", "api_mailbox")
     try:
         entries, available = ApiMailboxPool.from_config(config).inventory()
@@ -112,6 +117,7 @@ def list_mailbox_resources(
         result = mailbox_page(
             store, status=status, provider=provider, search=search, pool_keys=pool_keys,
             offset=(page - 1) * page_size, limit=None if select_all else page_size,
+            category=category,
         )
     else:
         # Preserve the unpaged API for existing callers, including archived rows.
@@ -131,6 +137,67 @@ def list_mailbox_resources(
 class ResourceDeleteRequest(BaseModel):
     ids: list[str] = Field(min_length=1)
     versions: dict[str, str] = Field(default_factory=dict)
+
+
+class ResourceValidateRequest(BaseModel):
+    ids: list[str] = Field(min_length=1)
+
+
+@router.post("/resources/validate-dead")
+def validate_dead_mailbox_resources(body: ResourceValidateRequest):
+    """Probe provider APIs for selected resources and archive revoked ones."""
+    config = ProviderSettingsRepository().resolve_runtime_settings("mailbox", "api_mailbox")
+    try:
+        pool = ApiMailboxPool.from_config(config)
+        entries = pool._entries()
+    except Exception as exc:
+        raise HTTPException(400, f"读取邮箱池失败: {exc}") from exc
+    by_email: dict[str, Any] = {}
+    for entry in entries:
+        key = str(entry.email or entry.key).strip().lower()
+        if key:
+            by_email.setdefault(key, entry)
+    lifecycle = MailboxAllocationLifecycle()
+    checked = valid = archived = skipped = failed = 0
+    errors: list[str] = []
+    for public_id in body.ids:
+        resource_id = lifecycle.parse_public_resource_id(public_id)
+        if resource_id is None:
+            skipped += 1
+            continue
+        rows = lifecycle.list_resources(resource_id=resource_id)
+        if not rows:
+            skipped += 1
+            continue
+        item = rows[0]
+        if str(item.get("status") or "") in {"bound", "allocated"}:
+            skipped += 1
+            continue
+        checked += 1
+        address = str(item.get("address") or "").strip().lower()
+        entry = by_email.get(address)
+        if entry is None:
+            failed += 1
+            errors.append(f"{address}: 当前邮箱池未找到配置")
+            continue
+        try:
+            pool._request(entry)
+            valid += 1
+        except Exception as exc:
+            if getattr(exc, "mailbox_invalid", False):
+                lifecycle.mark_resource_dead(resource_id, reason=str(exc))
+                archived += 1
+            else:
+                failed += 1
+                errors.append(f"{address}: {str(exc)[:100]}")
+    return {
+        "checked": checked,
+        "valid": valid,
+        "archived": archived,
+        "skipped": skipped,
+        "failed": failed,
+        "errors": errors[:10],
+    }
 
 
 @router.post("/resources/batch-delete")

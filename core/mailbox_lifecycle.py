@@ -81,6 +81,100 @@ FAILURE_METADATA_KEYS = (
     "last_failure_reason",
 )
 
+REVIEW_CATEGORY_RETRYABLE = "retryable"
+REVIEW_CATEGORY_CONSUMED = "consumed_login"
+REVIEW_CATEGORY_DEAD = "dead"
+REVIEW_CATEGORY_MANUAL = "manual"
+
+REVIEW_METADATA_KEYS = (
+    "review_category",
+    "failure_code",
+    "failure_stage",
+    "mailbox_consumed",
+    "recoverable",
+    "recover_action",
+    "review_reason",
+    "reviewed_at",
+    "archived_reason",
+)
+
+
+def classify_failure(reason: Any) -> dict[str, Any]:
+    """Classify a registration failure into a review bucket + structured fields."""
+    text = _text(reason)
+    lowered = text.lower()
+    stage = ""
+    if any(token in lowered for token in ("authorize", "cloudflare", "csrf", "auth_page")) or "授权" in text:
+        stage = "authorize"
+    elif "设置 chatgpt 密码" in lowered or "password" in lowered or "register" in lowered:
+        stage = "password"
+    elif any(token in text for token in ("验证码", "otp")) or "otp" in lowered:
+        stage = "otp"
+    elif any(token in text for token in ("创建 chatgpt 账号", "创建账号", "create_account", "unsupported_region")):
+        stage = "create_account"
+    elif "session" in lowered:
+        stage = "session"
+    elif any(token in text for token in ("撤销", "邮箱不存在", "invalid_access")):
+        stage = "mailbox"
+
+    def result(category: str, code: str, consumed: bool, recoverable: bool, action: str) -> dict[str, Any]:
+        return {
+            "review_category": category,
+            "failure_code": code,
+            "failure_stage": stage,
+            "mailbox_consumed": bool(consumed),
+            "recoverable": bool(recoverable),
+            "recover_action": action,
+        }
+
+    if (
+        any(token in lowered for token in ("api 邮箱不可用", "invalid_access", "invalid_email"))
+        or any(token in text for token in ("邮箱不存在或已撤销", "已撤销", "邮箱不存在"))
+    ):
+        return result(REVIEW_CATEGORY_DEAD, "revoked", False, False, "none")
+    if "account_creation_failed" in lowered:
+        if "创建 chatgpt 账号失败" in text:
+            stage = "create_account"
+        return result(REVIEW_CATEGORY_DEAD, "domain_blocked", stage == "create_account", False, "none")
+    if (
+        "获取 chatgpt session 失败" in lowered
+        or "unable to load site" in lowered
+        or "session 未取回" in text
+    ):
+        return result(REVIEW_CATEGORY_CONSUMED, "session_failed", True, True, "login")
+    if "invalid_auth_step" in lowered:
+        if "创建" in text:
+            stage = "create_account"
+        return result(REVIEW_CATEGORY_CONSUMED, "invalid_auth_step", True, True, "login")
+    if (
+        "等待 api 邮箱验证码超时" in lowered
+        or "等待验证码超时" in text
+        or "验证码超时" in text
+        or "code_timeout" in lowered
+    ):
+        return result(REVIEW_CATEGORY_CONSUMED, "otp_timeout", True, True, "login")
+    if "wrong_email_otp_code" in lowered or "邮箱验证码校验失败" in text:
+        return result(REVIEW_CATEGORY_CONSUMED, "wrong_otp_code", True, True, "login")
+    if "unsupported_region" in lowered:
+        return result(REVIEW_CATEGORY_CONSUMED, "unsupported_region", True, True, "login")
+    if "registration_disallowed" in lowered:
+        return result(REVIEW_CATEGORY_RETRYABLE, "registration_disallowed", False, True, "retry")
+    if "授权页" in text or "cloudflare" in lowered or "cloudflare" in text or "csrf" in lowered:
+        if "csrf" in lowered:
+            code = "csrf_failed"
+        elif "auth_page" in lowered:
+            code = "auth_page_missing"
+        else:
+            code = "authorize_timeout"
+        stage = "authorize"
+        return result(REVIEW_CATEGORY_RETRYABLE, code, False, True, "retry")
+    if "invalid_state" in lowered:
+        stage = "authorize"
+        return result(REVIEW_CATEGORY_RETRYABLE, "invalid_state", False, True, "retry")
+    if any(token in text for token in ("已用尽", "没有可用邮箱", "未获取到可用邮箱")):
+        return result(REVIEW_CATEGORY_MANUAL, "mailbox_pool_unavailable", False, True, "manual")
+    return result(REVIEW_CATEGORY_MANUAL, "unknown", False, True, "manual")
+
 
 def _parse_iso_datetime(value: Any) -> datetime | None:
     raw = _text(value)
@@ -417,7 +511,7 @@ class MailboxAllocationLifecycle:
         resource.updated_at = now
         metadata = resource.get_metadata()
         if metadata:
-            for key in FAILURE_METADATA_KEYS:
+            for key in (*FAILURE_METADATA_KEYS, *REVIEW_METADATA_KEYS):
                 metadata.pop(key, None)
             resource.set_metadata(metadata)
         session.add(allocation)
@@ -471,9 +565,17 @@ class MailboxAllocationLifecycle:
                     metadata["last_failure_reason"] = _text(reason)
                     metadata.pop("cooldown_until", None)
                     if failures >= retry_limit:
-                        resource.status = RESOURCE_PENDING_REVIEW
+                        review = classify_failure(reason)
+                        metadata.update(review)
+                        if review.get("review_category") == REVIEW_CATEGORY_DEAD:
+                            resource.status = RESOURCE_ARCHIVED
+                            metadata["archived_reason"] = _text(reason)
+                        else:
+                            resource.status = RESOURCE_PENDING_REVIEW
                     else:
                         resource.status = RESOURCE_AVAILABLE
+                        for key in REVIEW_METADATA_KEYS:
+                            metadata.pop(key, None)
                         if cooldown_seconds > 0:
                             metadata["cooldown_until"] = (
                                 now + timedelta(seconds=cooldown_seconds)
@@ -974,7 +1076,7 @@ class MailboxAllocationLifecycle:
             if not wanted or latest != wanted:
                 return False
             metadata = resource.get_metadata()
-            for key in FAILURE_METADATA_KEYS:
+            for key in (*FAILURE_METADATA_KEYS, *REVIEW_METADATA_KEYS):
                 metadata.pop(key, None)
             resource.set_metadata(metadata)
             resource.status = RESOURCE_AVAILABLE
@@ -982,6 +1084,67 @@ class MailboxAllocationLifecycle:
             session.add(resource)
             session.commit()
             return True
+
+    def mark_resource_dead(self, resource_id: int, *, reason: str) -> bool:
+        """Archive a resource whose mailbox provider revoked / invalidated it."""
+        now = _utcnow()
+        with Session(db.engine) as session:
+            resource = session.get(MailboxResourceModel, int(resource_id))
+            if resource is None or resource.status == RESOURCE_BOUND:
+                return False
+            metadata = resource.get_metadata()
+            metadata.update(classify_failure(reason))
+            metadata["last_failure_at"] = now.isoformat().replace("+00:00", "Z")
+            metadata["last_failure_reason"] = _text(reason)
+            metadata["review_reason"] = _text(reason)
+            metadata["reviewed_at"] = now.isoformat().replace("+00:00", "Z")
+            metadata["archived_reason"] = _text(reason)
+            metadata.pop("cooldown_until", None)
+            resource.set_metadata(metadata)
+            resource.status = RESOURCE_ARCHIVED
+            resource.updated_at = now
+            session.add(resource)
+            session.commit()
+            return True
+
+    def backfill_review_categories(self) -> dict[str, int]:
+        """Classify legacy pending_review / archived resources once."""
+        counts: dict[str, int] = {"updated": 0}
+        with Session(db.engine) as session:
+            resources = list(
+                session.exec(
+                    select(MailboxResourceModel).where(
+                        MailboxResourceModel.status.in_(
+                            (RESOURCE_PENDING_REVIEW, RESOURCE_ARCHIVED)
+                        )
+                    )
+                ).all()
+            )
+            for resource in resources:
+                metadata = resource.get_metadata()
+                if metadata.get("review_category"):
+                    continue
+                reason = _text(
+                    metadata.get("review_reason") or metadata.get("last_failure_reason")
+                )
+                if not reason:
+                    continue
+                review = classify_failure(reason)
+                metadata.update(review)
+                if (
+                    review["review_category"] == REVIEW_CATEGORY_DEAD
+                    and resource.status == RESOURCE_PENDING_REVIEW
+                ):
+                    resource.status = RESOURCE_ARCHIVED
+                    metadata["archived_reason"] = reason
+                resource.set_metadata(metadata)
+                resource.updated_at = _utcnow()
+                session.add(resource)
+                counts["updated"] += 1
+                category = str(review["review_category"])
+                counts[category] = counts.get(category, 0) + 1
+            session.commit()
+        return counts
 
     def release_resource(self, resource_id: int, *, reason: str = "用户释放") -> bool:
         with Session(db.engine) as session:
@@ -1047,6 +1210,19 @@ class MailboxAllocationLifecycle:
         latest: MailboxAllocationModel | None,
         link: MailboxAccountLinkModel | None,
     ) -> dict[str, Any]:
+        metadata = resource.get_metadata()
+        review_category = _text(metadata.get("review_category"))
+        if not review_category and resource.status in {
+            RESOURCE_PENDING_REVIEW,
+            RESOURCE_ARCHIVED,
+        }:
+            legacy_reason = _text(
+                metadata.get("review_reason") or metadata.get("last_failure_reason")
+            )
+            if legacy_reason:
+                review = classify_failure(legacy_reason)
+                metadata = {**review, **metadata}
+                review_category = _text(review.get("review_category"))
         public_id = cls.public_resource_id(int(resource.id or 0))
         return {
             "id": public_id,
@@ -1074,7 +1250,17 @@ class MailboxAllocationLifecycle:
             if latest and latest.status == ALLOCATION_ACTIVE
             else {},
             "usage": {},
-            "metadata": resource.get_metadata(),
+            "review_category": review_category,
+            "failure_code": _text(metadata.get("failure_code")),
+            "failure_stage": _text(metadata.get("failure_stage")),
+            "mailbox_consumed": metadata.get("mailbox_consumed"),
+            "recoverable": metadata.get("recoverable"),
+            "recover_action": _text(metadata.get("recover_action")),
+            "review_reason": _text(
+                metadata.get("review_reason") or metadata.get("last_failure_reason")
+            ),
+            "archived_reason": _text(metadata.get("archived_reason")),
+            "metadata": metadata,
             "chatgpt_account_id": int(link.account_id) if link and link.account_id else None,
             "chatgpt_account_email": link.account_email if link else "",
             "link_id": f"mbl_{link.id}" if link and link.id else "",

@@ -454,3 +454,143 @@ def test_migration_recovers_bound_mailbox_from_account_graph_after_json_delete(m
         assert link.account_id == account_id
         assert session.exec(select(ProviderAccountModel)).all() == []
         assert session.exec(select(ProviderResourceModel)).all() == []
+
+
+def test_failure_classification_buckets():
+    from core.mailbox_lifecycle import classify_failure
+
+    consumed = classify_failure("设置 ChatGPT 密码失败: invalid_auth_step: 会话无效")
+    assert consumed["review_category"] == "consumed_login"
+    assert consumed["failure_code"] == "invalid_auth_step"
+    assert consumed["mailbox_consumed"] is True
+
+    session = classify_failure("获取 ChatGPT session 失败: unable to load site")
+    assert session["review_category"] == "consumed_login"
+    assert session["failure_code"] == "session_failed"
+
+    otp = classify_failure("等待 API 邮箱验证码超时: code_timeout")
+    assert otp["review_category"] == "consumed_login"
+    assert otp["failure_code"] == "otp_timeout"
+
+    blocked = classify_failure("设置 ChatGPT 密码失败: account_creation_failed: signup rejected")
+    assert blocked["review_category"] == "dead"
+    assert blocked["failure_code"] == "domain_blocked"
+    assert blocked["recoverable"] is False
+
+    revoked = classify_failure("API 邮箱不可用: mailbox_invalid: invalid_access")
+    assert revoked["review_category"] == "dead"
+    assert revoked["failure_code"] == "revoked"
+
+    retry = classify_failure("授权页加载失败: csrf token missing")
+    assert retry["review_category"] == "retryable"
+    assert retry["failure_code"] == "csrf_failed"
+    assert retry["recoverable"] is True
+
+
+def test_domain_blocked_mailbox_is_archived_after_two_failures():
+    lifecycle = MailboxAllocationLifecycle()
+    mailbox = _mailbox("blocked@example.com", identifier="blocked-key")
+    first = lifecycle.allocate(
+        mailbox_account=mailbox,
+        provider="api_mailbox",
+        platform="chatgpt",
+        attempt_id="blocked-1",
+    )
+    assert lifecycle.release(
+        first.id,
+        outcome=ALLOCATION_FAILED,
+        reason="设置 ChatGPT 密码失败: account_creation_failed",
+        retry_limit=2,
+        cooldown_seconds=0,
+    )
+    resource = _resource("blocked-key")
+    assert resource.status == RESOURCE_AVAILABLE
+    assert resource.get_metadata()["failure_count"] == 1
+
+    second = lifecycle.allocate(
+        mailbox_account=mailbox,
+        provider="api_mailbox",
+        platform="chatgpt",
+        attempt_id="blocked-2",
+    )
+    assert lifecycle.release(
+        second.id,
+        outcome=ALLOCATION_FAILED,
+        reason="设置 ChatGPT 密码失败: account_creation_failed",
+        retry_limit=2,
+        cooldown_seconds=0,
+    )
+    with Session(db.engine) as session:
+        resource = session.exec(
+            select(MailboxResourceModel).where(MailboxResourceModel.resource_identifier == "blocked-key")
+        ).one()
+        assert resource.status == RESOURCE_ARCHIVED
+        metadata = resource.get_metadata()
+        assert metadata["review_category"] == "dead"
+        assert metadata["failure_code"] == "domain_blocked"
+        assert metadata["archived_reason"]
+    with pytest.raises(MailboxUnavailableError):
+        lifecycle.allocate(
+            mailbox_account=mailbox,
+            provider="api_mailbox",
+            platform="chatgpt",
+            attempt_id="blocked-3",
+        )
+
+
+def test_consumed_login_failure_enters_pending_review_and_legacy_backfill():
+    lifecycle = MailboxAllocationLifecycle()
+    mailbox = _mailbox("consumed@example.com", identifier="consumed-key")
+    allocation = lifecycle.allocate(
+        mailbox_account=mailbox,
+        provider="api_mailbox",
+        platform="chatgpt",
+        attempt_id="consumed-1",
+    )
+    assert lifecycle.release(
+        allocation.id,
+        outcome=ALLOCATION_FAILED,
+        reason="设置 ChatGPT 密码失败: invalid_auth_step",
+        retry_limit=1,
+        cooldown_seconds=0,
+    )
+    resource = _resource("consumed-key")
+    assert resource.status == RESOURCE_PENDING_REVIEW
+    metadata = resource.get_metadata()
+    assert metadata["review_category"] == "consumed_login"
+    assert metadata["failure_code"] == "invalid_auth_step"
+    assert metadata["mailbox_consumed"] is True
+
+    legacy = _mailbox("legacy@example.com", identifier="legacy-key")
+    legacy_allocation = lifecycle.allocate(
+        mailbox_account=legacy,
+        provider="api_mailbox",
+        platform="chatgpt",
+        attempt_id="legacy-1",
+    )
+    lifecycle.release(
+        legacy_allocation.id,
+        outcome=ALLOCATION_FAILED,
+        reason="等待 API 邮箱验证码超时",
+        retry_limit=1,
+        cooldown_seconds=0,
+    )
+    with Session(db.engine) as session:
+        legacy_resource = session.exec(
+            select(MailboxResourceModel).where(MailboxResourceModel.resource_identifier == "legacy-key")
+        ).one()
+        stripped = legacy_resource.get_metadata()
+        for key in ("review_category", "failure_code", "failure_stage", "mailbox_consumed", "recoverable", "recover_action"):
+            stripped.pop(key, None)
+        legacy_resource.set_metadata(stripped)
+        session.add(legacy_resource)
+        session.commit()
+    counts = lifecycle.backfill_review_categories()
+    assert counts["updated"] >= 1
+    with Session(db.engine) as session:
+        legacy_resource = session.exec(
+            select(MailboxResourceModel).where(MailboxResourceModel.resource_identifier == "legacy-key")
+        ).one()
+        metadata = legacy_resource.get_metadata()
+        assert metadata["review_category"] == "consumed_login"
+        assert metadata["failure_code"] == "otp_timeout"

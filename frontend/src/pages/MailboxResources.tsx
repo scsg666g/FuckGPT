@@ -64,6 +64,12 @@ type MailboxResource = {
   allocation_id?: string;
   allocation_status?: string;
   allocation_reason?: string;
+  review_category?: string;
+  failure_code?: string;
+  failure_stage?: string;
+  recoverable?: boolean;
+  recover_action?: string;
+  review_reason?: string;
   updated_at?: string;
   created_at?: string;
 };
@@ -86,6 +92,7 @@ type MailboxPayload = {
   total: number;
   counts: Record<string, number>;
   providers: string[];
+  review_counts?: Record<string, number>;
   paths?: Record<string, string>;
   api_mailbox_pool?: { total: number; allocatable: number } | { error: string };
 };
@@ -120,12 +127,32 @@ const statusOptions = [
   { value: "available", label: "台账可用" },
   { value: "outside_api_pool", label: "未加入当前池" },
   { value: "allocated", label: "已分配" },
-  { value: "pending_review", label: "验证码超时 · 待复核" },
+  { value: "pending_review", label: "待复核" },
   { value: "bound", label: "已绑定" },
   { value: "expired", label: "已过期" },
   { value: "archived", label: "已归档" },
   { value: "disabled", label: "禁用" },
 ];
+
+const reviewCategoryOptions = [
+  { value: "all", label: "全部分类" },
+  { value: "consumed_login", label: "需登录恢复" },
+  { value: "dead", label: "已废弃" },
+  { value: "manual", label: "其他待复核" },
+  { value: "retryable", label: "可重试" },
+];
+
+const reviewCategoryLabels: Record<string, string> = {
+  consumed_login: "需登录恢复",
+  dead: "已废弃",
+  manual: "其他待复核",
+  retryable: "可重试",
+};
+
+function reviewCategoryLabel(category?: string) {
+  if (!category) return "";
+  return reviewCategoryLabels[category] || category;
+}
 
 function isOutsideApiPool(resource: MailboxResource) {
   return resource.status === "available" && resource.in_api_pool === false;
@@ -135,7 +162,7 @@ function statusLabel(status?: string) {
   const normalized = String(status || "").toLowerCase();
   if (normalized === "bound" || normalized === "registered") return "已绑定";
   if (normalized === "allocated") return "已分配";
-  if (normalized === "pending_review") return "验证码超时 · 待复核";
+  if (normalized === "pending_review") return "待复核";
   if (normalized === "code_timeout") return "验证码超时";
   if (normalized === "available") return "可用";
   if (normalized === "expired") return "已过期";
@@ -257,6 +284,7 @@ function ActionMenu({
     onAction(resource, action);
   };
   const canRegister = resource.status === "available" && !resource.chatgpt_account_id;
+  const canValidate = !["bound", "registered", "allocated"].includes(resource.status);
 
   return (
     <div className="flex items-center justify-end gap-2">
@@ -287,6 +315,13 @@ function ActionMenu({
             className="w-full px-3 py-2 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
           >
             {resource.status === "pending_review" ? "恢复可用" : "释放邮箱"}
+          </button>
+          <button
+            onClick={() => run("validate")}
+            disabled={!canValidate}
+            className="w-full px-3 py-2 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+          >
+            校验失效
           </button>
           <div className="my-1 border-t border-[var(--border)]/70" />
           <button onClick={() => run("archive")} className="w-full px-3 py-2 text-left text-xs text-[#f0b0b0] transition-colors hover:bg-[rgba(239,68,68,0.08)] hover:text-[#ffd5d5]">
@@ -608,6 +643,21 @@ function DetailModal({
                       <div className="mt-1 break-all text-xs text-[var(--text-muted)]">{resource.chatgpt_account_email}</div>
                     ) : null}
                   </div>
+                  {resource.review_category ? (
+                    <div>
+                      <div className="text-xs text-[var(--text-muted)]">复核分类</div>
+                      <div className="mt-1 text-[var(--text-primary)]">
+                        {reviewCategoryLabel(resource.review_category)}
+                        {resource.failure_code ? ` · ${resource.failure_code}` : ""}
+                      </div>
+                      {resource.failure_stage ? (
+                        <div className="mt-1 text-xs text-[var(--text-muted)]">失败阶段：{resource.failure_stage}</div>
+                      ) : null}
+                      {resource.review_reason ? (
+                        <div className="mt-1 break-all text-xs text-[var(--text-muted)]">{resource.review_reason}</div>
+                      ) : null}
+                    </div>
+                  ) : null}
                   <div>
                     <div className="text-xs text-[var(--text-muted)]">最近分配历史</div>
                     <div className="mt-1 text-[var(--text-primary)]">
@@ -654,10 +704,11 @@ function DetailModal({
   );
 }
 
-export default function MailboxResources() {
-  const [payload, setPayload] = useState<MailboxPayload>({ items: [], total: 0, counts: {}, providers: [] });
-  const [statusFilter, setStatusFilter] = useState("all");
-  const [providerFilter, setProviderFilter] = useState("all");
+ export default function MailboxResources() {
+   const [payload, setPayload] = useState<MailboxPayload>({ items: [], total: 0, counts: {}, providers: [] });
+   const [statusFilter, setStatusFilter] = useState("all");
+   const [categoryFilter, setCategoryFilter] = useState("all");
+   const [providerFilter, setProviderFilter] = useState("all");
   const [search, setSearch] = useState("");
   const [searchDraft, setSearchDraft] = useState("");
   const [selected, setSelected] = useState<Map<string, MailboxResource>>(new Map());
@@ -696,8 +747,9 @@ export default function MailboxResources() {
   const allVisibleSelected = total > 0 && selectedCount === total && allPageSelected;
   const deletable = selectedResources.filter(item => item.status !== "allocated");
   const selectedRegistrableCount = selectedResources.filter((item) => item.status === "available" && !item.chatgpt_account_id).length;
-  const selectedRestorableCount = selectedResources.filter((item) => item.status === "pending_review" && item.mailbox_address_id && item.allocation_id).length;
-  const filters = new URLSearchParams({ status: statusFilter, provider: providerFilter, search }).toString();
+   const selectedRestorableCount = selectedResources.filter((item) => item.status === "pending_review" && item.mailbox_address_id && item.allocation_id).length;
+   const selectedValidatableCount = selectedResources.filter((item) => !["bound", "registered", "allocated"].includes(item.status)).length;
+   const filters = new URLSearchParams({ status: statusFilter, provider: providerFilter, search, category: categoryFilter }).toString();
   const selectionDisabled = loading || selectingAll || Boolean(bulkAction) || searchDraft.trim() !== search;
 
   useEffect(() => {
@@ -980,6 +1032,17 @@ export default function MailboxResources() {
         if (failures.length) setError(`恢复失败的邮箱保留选中状态。${failures[0]}`);
         return;
       }
+      if (action === "validate") {
+        const ids = items.map((item) => item.id);
+        if (!confirm(`校验 ${ids.length} 个选中邮箱？失效（已撤销）邮箱会自动归档为“已废弃”。`)) return;
+        const result: { checked: number; valid: number; archived: number; skipped: number; failed: number; errors?: string[] } =
+          await apiFetch("/mailboxes/resources/validate-dead", { method: "POST", body: JSON.stringify({ ids }) });
+        setSelected(new Map());
+        await load();
+        setNotice(`已校验 ${result.checked} 个：正常 ${result.valid} 个，失效归档 ${result.archived} 个，跳过 ${result.skipped} 个，失败 ${result.failed} 个`);
+        if (result.errors?.length) setError(result.errors.join("；"));
+        return;
+      }
       if (action === "archive") {
         const accountIds = Array.from(new Set(items.map((item) => item.mailbox_account_id).filter(Boolean)));
         if (accountIds.length === 0) throw new Error("选中项里没有可归档资源");
@@ -1024,6 +1087,13 @@ export default function MailboxResources() {
         setNotice(`已恢复邮箱 ${resource.address}`);
       }
       if (action === "archive") await archiveMailbox(resource);
+      if (action === "validate") {
+        const result: { checked: number; valid: number; archived: number; skipped: number; failed: number; errors?: string[] } =
+          await apiFetch("/mailboxes/resources/validate-dead", { method: "POST", body: JSON.stringify({ ids: [resource.id] }) });
+        await load();
+        setNotice(`已校验 ${resource.address}：正常 ${result.valid} 个，失效归档 ${result.archived} 个，跳过 ${result.skipped} 个，失败 ${result.failed} 个`);
+        if (result.errors?.length) setError(result.errors.join("；"));
+      }
     } catch (exc: any) {
       setError(exc?.message || "操作失败");
     }
@@ -1068,11 +1138,16 @@ export default function MailboxResources() {
               className="control-surface control-surface-compact pl-8"
             />
           </div>
-          <select aria-label="邮箱状态" className="control-surface control-surface-compact w-auto! min-w-28" value={statusFilter} disabled={Boolean(bulkAction)} onChange={(event) => { setStatusFilter(event.target.value); setPage(1); }}>
-            {statusOptions.map((option) => (
-              <option key={option.value} value={option.value}>{option.label}</option>
-            ))}
-          </select>
+           <select aria-label="邮箱状态" className="control-surface control-surface-compact w-auto! min-w-28" value={statusFilter} disabled={Boolean(bulkAction)} onChange={(event) => { setStatusFilter(event.target.value); setPage(1); }}>
+             {statusOptions.map((option) => (
+               <option key={option.value} value={option.value}>{option.label}</option>
+             ))}
+           </select>
+           <select aria-label="复核分类" className="control-surface control-surface-compact w-auto! min-w-32" value={categoryFilter} disabled={Boolean(bulkAction)} onChange={(event) => { setCategoryFilter(event.target.value); setPage(1); }}>
+             {reviewCategoryOptions.map((option) => (
+               <option key={option.value} value={option.value}>{option.label}</option>
+             ))}
+           </select>
           <select aria-label="服务商" className="control-surface control-surface-compact w-auto! min-w-32" value={providerFilter} disabled={Boolean(bulkAction)} onChange={(event) => { setProviderFilter(event.target.value); setPage(1); }}>
             <option value="all">全部服务商</option>
             {providers.map((provider) => (
@@ -1148,10 +1223,14 @@ export default function MailboxResources() {
               <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
               释放
             </Button>
-            <Button variant="outline" size="sm" onClick={() => runBulkAction("archive")} disabled={selectionDisabled} className="h-7 px-2.5 text-xs">
-              <Archive className="mr-1.5 h-3.5 w-3.5" />
-              归档资源
-            </Button>
+             <Button variant="outline" size="sm" onClick={() => runBulkAction("archive")} disabled={selectionDisabled} className="h-7 px-2.5 text-xs">
+               <Archive className="mr-1.5 h-3.5 w-3.5" />
+               归档资源
+             </Button>
+             <Button variant="outline" size="sm" onClick={() => runBulkAction("validate")} disabled={selectionDisabled || selectedValidatableCount === 0} className="h-7 px-2.5 text-xs">
+               <Search className="mr-1.5 h-3.5 w-3.5" />
+               {bulkAction === "validate" ? "校验中…" : `校验失效(${selectedValidatableCount})`}
+             </Button>
             <Button variant="outline" size="sm" onClick={() => runBulkAction("restore")} disabled={selectionDisabled || selectedRestorableCount === 0} className="h-7 px-2.5 text-xs">
               <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
               {bulkAction === "restore" ? "恢复中…" : `全部恢复可用(${selectedRestorableCount})`}
@@ -1230,12 +1309,17 @@ export default function MailboxResources() {
                       )}
                     </div>
                   </td>
-                  <td className="px-3 py-2.5 align-top">
-                    <StatusPill status={resource.status} />
-                    {isOutsideApiPool(resource) && (
-                      <div className="mt-1 text-xs text-amber-600 dark:text-amber-400">未加入当前池</div>
-                    )}
-                  </td>
+                   <td className="px-3 py-2.5 align-top">
+                     <StatusPill status={resource.status} />
+                     {resource.review_category ? (
+                       <div className="mt-1 text-xs text-[var(--text-muted)]" title={resource.review_reason || resource.failure_code || ""}>
+                         {reviewCategoryLabel(resource.review_category)}
+                       </div>
+                     ) : null}
+                     {isOutsideApiPool(resource) && (
+                       <div className="mt-1 text-xs text-amber-600 dark:text-amber-400">未加入当前池</div>
+                     )}
+                   </td>
                   <td className="px-3 py-2.5 align-top text-[var(--text-secondary)]">
                     <div className="truncate" title={resource.provider}>{providerLabel(resource.provider)}</div>
                   </td>
