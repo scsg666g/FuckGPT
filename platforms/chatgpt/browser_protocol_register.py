@@ -19,7 +19,6 @@ from .constants import (
     CHATGPT_APP,
     OPENAI_API_ENDPOINTS,
     OPENAI_AUTH,
-    SENTINEL_SDK_URL,
 )
 
 
@@ -37,9 +36,11 @@ LAST_NAMES = (
 
 def _random_profile() -> tuple[str, str]:
     name = f"{random.choice(FIRST_NAMES)} {random.choice(LAST_NAMES)}"
-    age = random.randint(24, 36)
-    birthdate = (datetime.now() - timedelta(days=age * 365)).strftime("%Y-%m-%d")
-    return name, birthdate
+    today = datetime.now().date()
+    age = random.randint(24, 45)
+    # 用真实随机生日而不是固定 age*365，避免同一天注册的账号生日完全一致。
+    birth = today - timedelta(days=age * 365 + random.randint(0, 364))
+    return name, birth.strftime("%Y-%m-%d")
 
 
 def _check_cancelled(cancel_check: Callable[[], bool] | None) -> None:
@@ -70,18 +71,47 @@ def _require_success(result: dict, label: str) -> dict:
     return data
 
 
+_SENTINEL_SDK_PREDICATE = """
+() => {
+  const root = window.wrappedJSObject || window;
+  const sdk = root.SentinelSDK || window.SentinelSDK;
+  return Boolean(
+    sdk
+    && typeof sdk.token === 'function'
+    && (
+      (typeof sdk.sessionObserverToken === 'function')
+      || (typeof sdk.init === 'function')
+    )
+  );
+}
+"""
+
+
 def _wait_for_public_sentinel_sdk(page, log, timeout: float = 20) -> None:
-    predicate = "() => typeof window.SentinelSDK?.token === 'function'"
+    """等待页面自己加载的官方 Sentinel SDK 就绪。
+
+    页面通过 nonce 脚本在 auth 域上下文中初始化 SDK，所以全局变量挂在
+    Firefox 的 sandbox 扩展对象上，必须经 ``window.wrappedJSObject`` 访问，
+    不能用 ``add_script_tag`` 注入（CSP strict-dynamic 会拦掉，且会与页面
+    自己的 SDK 实例竞争）。
+    """
+    if not hasattr(page, "wait_for_function"):
+        return
     try:
-        page.wait_for_function(predicate, timeout=max(int(timeout * 1000), 1000))
+        page.wait_for_function(
+            _SENTINEL_SDK_PREDICATE,
+            timeout=max(int(timeout * 1000), 1000),
+        )
         return
     except Exception:
         pass
 
-    log("Browser Protocol 页面未发现 Sentinel SDK，加载官方 SDK...")
+    log("Browser Protocol 页面未发现 Sentinel SDK，等待官方脚本初始化...")
     try:
-        page.add_script_tag(url=SENTINEL_SDK_URL)
-        page.wait_for_function(predicate, timeout=max(int(timeout * 1000), 1000))
+        page.wait_for_function(
+            _SENTINEL_SDK_PREDICATE,
+            timeout=max(int(timeout * 1000), 1000),
+        )
     except Exception as exc:
         raise RuntimeError(f"Browser Protocol Sentinel SDK 初始化失败: {exc}") from exc
 
@@ -95,22 +125,33 @@ def _browser_sentinel_headers(page, flow: str, log) -> dict[str, str]:
         result = page.evaluate(
             """
             async (flow) => {
-              const sdk = window.SentinelSDK;
+              const root = window.wrappedJSObject || window;
+              const sdk = root.SentinelSDK || window.SentinelSDK;
               const parse = (value) => {
                 if (value === null || value === undefined || value === '') return null;
                 if (typeof value !== 'string') return value;
                 try { return JSON.parse(value); } catch { return value; }
               };
+              if (!sdk || typeof sdk.token !== 'function') {
+                return { token: null, so: null, sdkMissing: true };
+              }
               const token = parse(await sdk.token(flow));
               let so = null;
               if (typeof sdk.sessionObserverToken === 'function') {
-                try { so = parse(await sdk.sessionObserverToken(flow)); } catch {}
+                try {
+                  const rawSo = await sdk.sessionObserverToken(flow);
+                  so = parse(rawSo);
+                } catch {}
               }
               return { token, so };
             }
             """,
             flow,
         )
+        if isinstance(result, dict) and result.get("sdkMissing"):
+            if attempt < 3:
+                _wait_for_public_sentinel_sdk(page, log, timeout=10)
+                continue
         token = result.get("token") if isinstance(result, dict) else None
         if isinstance(token, dict):
             missing = [key for key in ("p", "c", "id", "flow") if not str(token.get(key) or "")]
@@ -132,9 +173,19 @@ def _browser_sentinel_headers(page, flow: str, log) -> dict[str, str]:
     headers = {
         "openai-sentinel-token": json.dumps(token, separators=(",", ":")),
     }
+    # sessionObserverToken 有时返回包装对象 {"so": {...}}，有时直接返回
+    # {"so": str, "c": ..., "id": ..., "flow": ...}；两种都按原样透传，
+    # 让服务端校验它自己的签名结构。
     so = result.get("so") if isinstance(result, dict) else None
     if isinstance(so, dict) and so:
-        headers["openai-sentinel-so-token"] = json.dumps(so, separators=(",", ":"))
+        if isinstance(so.get("so"), dict) and so.get("so"):
+            headers["openai-sentinel-so-token"] = json.dumps(
+                so["so"], separators=(",", ":")
+            )
+        else:
+            headers["openai-sentinel-so-token"] = json.dumps(
+                so, separators=(",", ":")
+            )
     elif isinstance(so, str) and so:
         headers["openai-sentinel-so-token"] = so
     return headers
@@ -183,6 +234,62 @@ def _navigate(page, target: str, log) -> str:
     return str(getattr(page, "url", "") or url)
 
 
+def _current_auth_page(page) -> str:
+    """取当前 auth 会话的 page token（?auth_page=...）。
+
+    OpenAI auth 用这个 token 把密码页/OTP 页绑定到同一个 sign-in session；
+    丢掉它直接访问裸 URL 会得到 "Your session has ended"。
+    """
+    from urllib.parse import parse_qs, urlparse
+
+    try:
+        parsed = urlparse(str(getattr(page, "url", "") or ""))
+        values = parse_qs(parsed.query)
+        token = str((values.get("auth_page") or [""])[0] or "").strip()
+        return token
+    except Exception:
+        return ""
+
+
+def _auth_scoped_url(page, path: str) -> str:
+    """把 auth 路径拼成带当前 auth_page token 的 URL。"""
+    from urllib.parse import urlencode
+
+    target = urljoin(OPENAI_AUTH, str(path or "").strip())
+    token = _current_auth_page(page)
+    if not token or "auth_page=" in target:
+        return target
+    sep = "&" if "?" in target else "?"
+    return f"{target}{sep}{urlencode({'auth_page': token})}"
+
+
+_AUTH_SESSION_COOKIES = {
+    "__Secure-next-auth.session-token",
+    "next-auth.session-token",
+    "__Secure-authjs.session-token",
+    "login_session",
+    "oai-client-auth-session",
+}
+
+
+def _settle_session_cookies(page, log, timeout: float = 5.0) -> None:
+    """等 ChatGPT 域会话 Cookie 落盘，避免下一步 session 请求抢跑拿到空 token。"""
+    context = getattr(page, "context", None)
+    cookies_fn = getattr(context, "cookies", None)
+    if not callable(cookies_fn):
+        return
+    deadline = time.time() + max(float(timeout or 0), 0.5)
+    while time.time() < deadline:
+        try:
+            names = {str(item.get("name") or "") for item in cookies_fn()}
+        except Exception:
+            return
+        if names & _AUTH_SESSION_COOKIES:
+            return
+        time.sleep(0.25)
+    log("Browser Protocol: 会话 Cookie 尚未出现，继续后续 session 获取")
+
+
 def browser_protocol_registration_flow(
     page,
     email: str,
@@ -216,11 +323,17 @@ def browser_protocol_registration_flow(
     _start_browser_signup_via_authorize(page, email, device_id, log)
 
     _check_cancelled(cancel_check)
-    password_url = f"{OPENAI_AUTH}/create-account/password"
+    # 保持 auth_page token：浏览器模式也是从 OTP 页点 "Continue with password"
+    # 带 auth_page 进入密码页；裸 URL 会触发 "Your session has ended"。
+    password_path = "/create-account/password"
+    password_url = _auth_scoped_url(page, password_path)
     log("Browser Protocol: 打开密码注册 Origin")
     _navigate(page, password_url, log)
     if "auth.openai.com" not in str(getattr(page, "url", "") or "").lower():
         raise RuntimeError("Browser Protocol 未进入 OpenAI Auth Origin")
+    # 到达后 SDK 才能初始化（auth 页的 nonce 脚本加载需要时间），
+    # 这里显式等一次，避免后续 token 生成拿到 undefined。
+    _wait_for_public_sentinel_sdk(page, log, timeout=15)
 
     log("Browser Protocol: 页面内 Fetch 提交注册密码")
     password_headers = _browser_sentinel_headers(page, "username_password_create", log)
@@ -254,11 +367,14 @@ def browser_protocol_registration_flow(
 
     _check_cancelled(cancel_check)
     log("Browser Protocol: 页面内 Fetch 校验邮箱验证码")
+    _wait_for_public_sentinel_sdk(page, log, timeout=15)
+    otp_headers = _browser_sentinel_headers(page, "email_otp_validate", log)
     otp_result = _auth_json_fetch(
         page,
         OPENAI_API_ENDPOINTS["validate_otp"],
         method="POST",
         payload={"code": code},
+        headers=otp_headers,
     )
     otp_data = _require_success(otp_result, "Browser Protocol OTP 校验失败")
     otp_continue = str(otp_data.get("continue_url") or "/about-you").strip()
@@ -270,6 +386,7 @@ def browser_protocol_registration_flow(
     for attempt in range(1, 4):
         _check_cancelled(cancel_check)
         log(f"Browser Protocol: 页面内 Fetch 创建账号资料 ({attempt}/3)")
+        _wait_for_public_sentinel_sdk(page, log, timeout=15)
         create_headers = _browser_sentinel_headers(page, "oauth_create_account", log)
         create_result = _auth_json_fetch(
             page,
@@ -304,6 +421,7 @@ def browser_protocol_registration_flow(
         state = _derive_registration_state_from_page(page)
         if _is_registration_complete(state):
             _handle_post_signup_onboarding(page, log)
+            _settle_session_cookies(page, log)
             state["registration_auth_mode"] = "password"
             state["browser_protocol"] = True
             return state
@@ -317,6 +435,7 @@ def browser_protocol_registration_flow(
                 }
             )
             _handle_post_signup_onboarding(page, log)
+            _settle_session_cookies(page, log)
             return state
         time.sleep(0.25)
     raise RuntimeError(f"Browser Protocol OAuth callback 后未进入 ChatGPT: {getattr(page, 'url', '')}")
