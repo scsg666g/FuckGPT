@@ -52,9 +52,15 @@ class ApiExtractProvider(BaseProxyProvider):
         )
 
     def _fetch(self) -> list[str]:
-        """从 API 获取代理列表。"""
+        """从 API 获取代理列表（配置了前置代理时经前置代理请求）。"""
         try:
-            resp = proxy_providers.requests.get(self.api_url, timeout=self.timeout)
+            from core.proxy_chain import front_proxy_requests_map
+
+            kwargs: dict = {"timeout": self.timeout}
+            proxies = front_proxy_requests_map()
+            if proxies:
+                kwargs["proxies"] = proxies
+            resp = proxy_providers.requests.get(self.api_url, **kwargs)
             resp.raise_for_status()
             text = resp.text.strip()
         except Exception as exc:

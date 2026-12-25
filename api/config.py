@@ -32,6 +32,10 @@ class ConfigUpdateRequest(BaseModel):
             if not (raw.isascii() and raw.isdecimal() and minimum <= int(raw) <= maximum):
                 raise ValueError(message)
             data[limit_key] = str(int(raw))
+        if "front_proxy_url" in data:
+            from core.proxy_chain import validate_front_proxy_url
+
+            data["front_proxy_url"] = validate_front_proxy_url(data["front_proxy_url"])
         return data
 
 

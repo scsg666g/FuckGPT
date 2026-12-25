@@ -29,14 +29,18 @@ def resolve_proxy_by_mode(
     proxy_getter: Callable[[], str | None] | None = None,
     default: str = PROXY_MODE_DIRECT,
 ) -> str | None:
+    from core.proxy_chain import chain_proxy_url
+
     resolved_mode = normalize_proxy_mode(mode, default=default)
     if resolved_mode == PROXY_MODE_MANUAL:
-        return str(manual_proxy or "").strip() or None
-    if resolved_mode == PROXY_MODE_PROXY_SERVICE:
-        return proxy_getter() if proxy_getter else None
-    if resolved_mode == PROXY_MODE_FOLLOW_PLATFORM:
-        return str(follow_proxy or "").strip() or None
-    return None
+        proxy = str(manual_proxy or "").strip() or None
+    elif resolved_mode == PROXY_MODE_PROXY_SERVICE:
+        proxy = (proxy_getter() if proxy_getter else None) or None
+    elif resolved_mode == PROXY_MODE_FOLLOW_PLATFORM:
+        proxy = str(follow_proxy or "").strip() or None
+    else:
+        return None
+    return chain_proxy_url(proxy) or None
 
 
 def mask_proxy_url(proxy_url: str | None) -> str:
@@ -45,6 +49,14 @@ def mask_proxy_url(proxy_url: str | None) -> str:
     text = str(proxy_url or "").strip()
     if not text:
         return ""
+    try:
+        from core.proxy_chain import describe_chain_proxy_url
+
+        described = describe_chain_proxy_url(text)
+        if described:
+            return described
+    except Exception:
+        pass
     try:
         parsed = urlsplit(text)
         if not parsed.username and not parsed.password:

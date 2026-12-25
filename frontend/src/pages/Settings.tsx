@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import ProviderCards from '@/components/settings/ProviderCards'
 import Changpt2apiCard from '@/components/settings/Changpt2apiCard'
+import FrontProxyCard from '@/components/settings/FrontProxyCard'
 import { getConfigOptions } from '@/lib/app-data'
 import type { ProviderOption, ProviderSetting } from '@/lib/config-options'
 import { useI18n } from '@/lib/i18n-context'
@@ -62,6 +63,7 @@ export default function Settings({ providerType = 'mailbox' }: { providerType?: 
 
   return (
     <div className="space-y-4">
+      {providerType === 'proxy' && <FrontProxyCard />}
       {error && (
         <div className="rounded-lg border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-300">
           {error}

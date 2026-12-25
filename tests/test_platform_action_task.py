@@ -316,6 +316,118 @@ def test_mailbox_registration_replenishes_until_two_successes(monkeypatch):
     assert logger.result_data["success"] == 2
     assert logger.result_data["fail"] == 1
     assert any("邮箱 pending@example.com 本次失败" in str(event[1]) for event in logger.events)
+    assert any("原因: 邮箱验证失败" in str(event[1]) for event in logger.events)
+
+
+def test_register_failure_logs_reason_and_actionable_hint(monkeypatch):
+    class FakePlatform:
+        def register(self, email=None, password=None):
+            raise RuntimeError(
+                "设置 ChatGPT 密码失败: account_creation_failed: "
+                "Failed to create account. Please try again."
+            )
+
+    monkeypatch.setattr(tasks_module, "get", lambda platform_name: object)
+    monkeypatch.setattr(
+        tasks_module,
+        "_build_platform_instance",
+        lambda *args, **kwargs: FakePlatform(),
+    )
+    monkeypatch.setattr("core.base_mailbox.create_mailbox", lambda *args, **kwargs: object())
+
+    logger = _FakeLogger()
+    tasks_module._execute_register_task(
+        {
+            "platform": "chatgpt",
+            "count": 1,
+            "concurrency": 1,
+            "extra": {"identity_provider": "mailbox"},
+        },
+        logger,
+    )
+
+    assert logger.finished[0] == tasks_module.TASK_STATUS_FAILED
+    joined = "\n".join(str(event[1]) for event in logger.events)
+    assert "account_creation_failed" in joined
+    assert "一次性/临时邮箱域名被限制" in joined
+    assert "提示：" in logger.finished[1]
+
+
+def test_transient_authorization_failure_preserves_mailbox_and_retries(monkeypatch):
+    calls = {"n": 0}
+    release_calls = []
+
+    class FakeIdentity:
+        email = "keepme@example.com"
+        metadata = {"mailbox_allocation_id": "mba_keep"}
+
+    class FakePlatform:
+        _last_identity = FakeIdentity()
+
+        def register(self, email=None, password=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                error = RuntimeError(
+                    "OpenAI 授权页 Cloudflare 验证超时"
+                    "（授权会话未建立，未提交密码/验证码）"
+                )
+                setattr(error, "mailbox_transient", True)
+                raise error
+            return Account(
+                platform="chatgpt",
+                email="keepme@example.com",
+                password="Secret123!",
+                extra={"access_token": "access-token"},
+            )
+
+    def fake_release(self, allocation_id, *, outcome, reason="", **kwargs):
+        release_calls.append(
+            {
+                "allocation_id": allocation_id,
+                "outcome": outcome,
+                "reason": reason,
+                **kwargs,
+            }
+        )
+        return True
+
+    monkeypatch.setattr(tasks_module, "get", lambda platform_name: object)
+    monkeypatch.setattr(
+        tasks_module,
+        "_build_platform_instance",
+        lambda *args, **kwargs: FakePlatform(),
+    )
+    monkeypatch.setattr(
+        tasks_module,
+        "save_account",
+        lambda account, **kwargs: type("SavedAccount", (), {"id": 9})(),
+    )
+    monkeypatch.setattr("core.base_mailbox.create_mailbox", lambda *args, **kwargs: object())
+    monkeypatch.setattr(
+        "core.mailbox_lifecycle.MailboxAllocationLifecycle.release",
+        fake_release,
+    )
+
+    logger = _FakeLogger()
+    tasks_module._execute_register_task(
+        {
+            "platform": "chatgpt",
+            "count": 1,
+            "concurrency": 1,
+            "extra": {"identity_provider": "mailbox", "mail_provider": "api_mailbox"},
+        },
+        logger,
+    )
+
+    assert logger.finished == (tasks_module.TASK_STATUS_SUCCEEDED, "")
+    assert calls["n"] == 2
+    assert release_calls
+    assert release_calls[0]["allocation_id"] == "mba_keep"
+    assert release_calls[0]["count_failure"] is False
+    assert release_calls[0]["cooldown_seconds"] == 0
+    joined = "\n".join(str(event[1]) for event in logger.events)
+    assert "临时授权验证失败，未提交密码/验证码，邮箱保持可用并重试" in joined
+    assert "邮箱未被消耗" in joined
 
 
 def test_register_task_fails_when_target_success_not_reached(monkeypatch):

@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from core.base_platform import BasePlatform, Account, AccountStatus, RegisterConfig
 from core.base_mailbox import BaseMailbox
 from core.network_retry import is_retryable_network_error
+from core.proxy_chain import chain_proxy_url
 from core.registration import BrowserRegistrationAdapter, OtpSpec, ProtocolMailboxAdapter, RegistrationResult
 from core.registration.helpers import resolve_timeout
 from core.registry import register
@@ -500,7 +501,7 @@ class ChatGPTPlatform(BasePlatform):
             a.chatgpt_account_id = a.account_id
 
             region = str(getattr(account, "region", "") or extra.get("region", "") or "").strip()
-            configured_proxy = self.config.proxy if self.config else None
+            configured_proxy = chain_proxy_url(self.config.proxy) if self.config else None
             disable_proxy_pool = _truthy((self.config.extra or {}).get("disable_proxy_pool")) if self.config else False
             strict_proxy = _truthy((self.config.extra or {}).get("strict_proxy")) if self.config else False
             raise_check_errors = _truthy((self.config.extra or {}).get("raise_check_errors")) if self.config else False
@@ -518,15 +519,16 @@ class ChatGPTPlatform(BasePlatform):
             last_error: Exception | None = None
             for proxy, should_report in proxy_candidates:
                 try:
+                    fetch_proxy = chain_proxy_url(proxy) if proxy else None
                     try:
-                        details = fetch_subscription_status_details(a, proxy=proxy, timeout=request_timeout)
+                        details = fetch_subscription_status_details(a, proxy=fetch_proxy, timeout=request_timeout)
                     except TypeError as exc:
                         # Keep compatibility with lightweight provider stubs
                         # used by plugins/tests that still expose the old
                         # two-argument call shape.
                         if "timeout" not in str(exc):
                             raise
-                        details = fetch_subscription_status_details(a, proxy=proxy)
+                        details = fetch_subscription_status_details(a, proxy=fetch_proxy)
                     if should_report and proxy:
                         proxy_pool.report_success(proxy)
                     status = details.get("status")

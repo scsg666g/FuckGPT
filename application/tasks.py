@@ -31,6 +31,7 @@ from core.datetime_utils import format_local_clock, serialize_datetime
 from core.db import AccountModel, AccountStatusModel, TaskEventModel, TaskModel, engine, save_account
 from core.network_retry import is_retryable_network_error
 from core.platform_accounts import build_platform_account
+from core.proxy_chain import chain_proxy_url
 from core.proxy_resolution import (
     PROXY_MODE_DIRECT,
     PROXY_MODE_MANUAL,
@@ -41,6 +42,72 @@ from core.proxy_resolution import (
 )
 from core.registry import get
 from infrastructure.platform_runtime import PlatformRuntime, persist_action_failure
+
+
+def _format_bytes(value: int) -> str:
+    size = float(max(int(value), 0))
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            if unit == "B":
+                return f"{int(size)} {unit}"
+            return f"{size:.2f} {unit}"
+        size /= 1024.0
+    return f"{size:.2f} GB"
+
+
+def _registration_failure_hint(reason: str) -> str:
+    """Return a short user-facing hint for common registration failures."""
+    text = str(reason or "").strip()
+    if not text:
+        return ""
+    lowered = text.lower()
+    if "account_creation_failed" in lowered:
+        return (
+            "提示：OpenAI 拒绝为该邮箱域名创建账号，通常是一次性/临时邮箱域名被限制；"
+            "请更换可用邮箱域名，该邮箱多次失败后会自动进入待复核。"
+        )
+    if "registration_disallowed" in lowered:
+        return (
+            "提示：OpenAI 风控临时拒绝创建账号，程序会自动更换 Sentinel 证明重试；"
+            "多次失败会进入待复核，可尝试更换代理出口或稍后再试。"
+        )
+    if "授权页" in text and (
+        "cloudflare" in lowered or "超时" in text or "未建立" in text or "访问失败" in text
+    ):
+        return (
+            "提示：OpenAI 授权页 Cloudflare 验证超时（代理/网络临时问题），"
+            "本次未提交密码/验证码，邮箱未被消耗，可直接重试或更换代理出口。"
+        )
+    if (
+        "invalid_auth_step" in lowered
+        or "invalid_state" in lowered
+        or "sign-in session is no longer valid" in lowered
+        or "session is no longer valid" in lowered
+    ):
+        return (
+            "提示：注册会话已失效（可能是授权步骤未完成，或该邮箱此前已提交过密码/验证码）；"
+            "若该邮箱尚未提交密码可重试，否则建议更换邮箱。"
+        )
+    if "user_already_exists" in lowered or "email already exists" in lowered or "already registered" in lowered:
+        return "提示：该邮箱已存在 ChatGPT 账号，请改用登录流程或更换邮箱。"
+    if "已用尽" in text or "没有可用邮箱" in text or "未获取到可用邮箱" in text:
+        return "提示：邮箱池没有可用邮箱，请添加新邮箱或将待复核邮箱恢复可用。"
+    if "验证码" in text and any(
+        keyword in lowered or keyword in text
+        for keyword in ("校验失败", "invalid", "incorrect", "wrong", "expired", "过期")
+    ):
+        return "提示：邮箱验证码无效或已过期，请检查邮箱 API / 取码通道是否返回了最新验证码。"
+    if "验证码" in text and ("超时" in text or "未收到" in text or "timeout" in lowered):
+        return "提示：未在超时时间内获取到邮箱验证码，请检查邮箱 API / 取码通道是否正常。"
+    if "sentinel" in lowered:
+        return "提示：Sentinel 校验生成失败，请检查代理网络后重试或更换代理出口。"
+    if "代理" in text and any(
+        keyword in lowered or keyword in text
+        for keyword in ("失败", "异常", "超时", "timeout", "proxy", "获取")
+    ):
+        return "提示：代理获取或连接失败，请检查代理服务 / 前置代理配置。"
+    return ""
+
 
 TASK_TYPE_REGISTER = "register"
 TASK_TYPE_ACCOUNT_CHECK_ALL = "account_check_all"
@@ -1132,6 +1199,7 @@ def _run_single_account_check(
     request_timeout_seconds: int = 20,
     track_invalid_attempt: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
+    proxy = chain_proxy_url(proxy) or None
     with Session(engine) as session:
         model = session.get(AccountModel, account_id)
         if not model:
@@ -1729,6 +1797,40 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
     payload["extra"] = extra
 
     logger.set_progress(0, count)
+    from core.proxy_chain import proxy_chain_traffic_totals
+
+    proxy_traffic_before = proxy_chain_traffic_totals()
+
+    def _log_proxy_traffic() -> None:
+        after = proxy_chain_traffic_totals()
+        upload = max(after["upload_bytes"] - proxy_traffic_before["upload_bytes"], 0)
+        download = max(after["download_bytes"] - proxy_traffic_before["download_bytes"], 0)
+        total = max(after["total_bytes"] - proxy_traffic_before["total_bytes"], 0)
+        connections = max(after["connections"] - proxy_traffic_before["connections"], 0)
+        if total <= 0 and connections <= 0:
+            return
+        before_targets = proxy_traffic_before.get("targets") or {}
+        deltas: list[tuple[int, str]] = []
+        for host, values in (after.get("targets") or {}).items():
+            base = before_targets.get(host) or {}
+            host_total = max(
+                values.get("upload_bytes", 0) + values.get("download_bytes", 0)
+                - base.get("upload_bytes", 0) - base.get("download_bytes", 0),
+                0,
+            )
+            if host_total > 0:
+                deltas.append((host_total, host))
+        deltas.sort(reverse=True)
+        top_text = ""
+        if deltas:
+            top_text = "；主要目标: " + ", ".join(
+                f"{host} {_format_bytes(size)}" for size, host in deltas[:3]
+            )
+        logger.log(
+            f"代理流量统计: 上传 {_format_bytes(upload)}，下载 {_format_bytes(download)}，"
+            f"合计 {_format_bytes(total)}，连接 {connections} 次{top_text}"
+        )
+
     try:
         get(platform_name)
     except Exception as exc:
@@ -1878,6 +1980,8 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
             mailbox_round = 0
             mailbox_failures: dict[str, int] = {}
             exhausted_mailboxes: set[str] = set()
+            transient_failures = 0
+            max_transient_retries = max(min(int(retry_limit), 2), 1)
             worker_payload = {**payload, "extra": dict(payload.get("extra") or {})}
             while account is None:
                 mailbox_round += 1
@@ -1889,6 +1993,7 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                 round_failure = ""
                 round_existing = False
                 round_identity = None
+                transient_mailbox = False
                 round_count_failure = True
                 released_allocation = ""
                 proxy_attempt = 1
@@ -1928,12 +2033,13 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                         round_failure = str(exc)
                         round_identity = getattr(platform, "_last_identity", None)
                         round_existing = bool(getattr(exc, "preserve_mailbox", False))
+                        transient_mailbox = bool(getattr(exc, "mailbox_transient", False))
                         retryable_network = (
                             platform_proxy_mode == PROXY_MODE_PROXY_SERVICE
                             and proxy_attempt < attempts
                             and is_retryable_network_error(exc)
                         )
-                        round_count_failure = not retryable_network
+                        round_count_failure = not (retryable_network or transient_mailbox)
                         platform_allocation = MailboxAllocationLifecycle.allocation_id_from_platform(platform)
                         if platform_allocation:
                             released_allocation = platform_allocation
@@ -1948,12 +2054,18 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                                     outcome=ALLOCATION_CODE_TIMEOUT,
                                     reason=str(getattr(platform, "mailbox_code_timeout", "")),
                                 )
-                            elif retryable_network:
-                                # 代理网络异常属于换 IP 重试，不计入邮箱失败次数。
+                            elif retryable_network or transient_mailbox:
+                                # 代理网络异常/授权页临时超时属于可重试问题：
+                                # 不提交密码/验证码、不计邮箱失败次数、不冷却。
                                 lifecycle.release(
                                     platform_allocation,
                                     outcome=ALLOCATION_FAILED,
-                                    reason=round_failure or "代理网络异常",
+                                    reason=round_failure
+                                    or (
+                                        "代理网络异常"
+                                        if retryable_network
+                                        else "授权页临时验证失败"
+                                    ),
                                     count_failure=False,
                                     cooldown_seconds=0,
                                 )
@@ -1997,14 +2109,22 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                         raise RuntimeError(failure_reason or "邮箱重试次数已达上限")
                     failures = mailbox_failures.get(mailbox_key, 0) + 1
                     mailbox_failures[mailbox_key] = failures
+                    mailbox_label = str(getattr(identity, "email", "") or released_allocation)
+                    failure_hint = _registration_failure_hint(failure_reason)
                     if failures >= retry_limit:
                         exhausted_mailboxes.add(mailbox_key)
                         logger.log(
-                            f"邮箱 {mailbox_key} 连续失败达到重试上限 {retry_limit}，后续不再使用",
+                            f"邮箱 {mailbox_label} 连续失败达到重试上限 {retry_limit}，已进入待复核"
+                            f"（原因: {failure_reason or '未知错误'}）"
+                            + (f"；{failure_hint}" if failure_hint else ""),
                             level="warning",
                         )
-                    mailbox_label = str(getattr(identity, "email", "") or released_allocation)
-                    logger.log(f"邮箱 {mailbox_label} 本次失败，冷却结束或切换下一个邮箱后继续", level="warning")
+                    logger.log(
+                        f"邮箱 {mailbox_label} 本次失败（原因: {failure_reason or '未知错误'}）"
+                        + (f"；{failure_hint}" if failure_hint else "")
+                        + "，冷却结束或切换下一个邮箱后继续",
+                        level="warning",
+                    )
                 if not released_allocation and not round_existing:
                     delay = (
                         lifecycle.next_retry_delay(provider_name=provider_name)
@@ -2014,9 +2134,28 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                     if delay is None:
                         raise RuntimeError(failure_reason or "没有可用邮箱")
                     wait_seconds = min(max(float(delay), 0.2) + 0.05, 300.0)
-                    logger.log(f"邮箱池冷却/占用中，等待 {wait_seconds:.1f} 秒后换下一个邮箱")
+                    failure_hint = _registration_failure_hint(failure_reason)
+                    logger.log(
+                        f"邮箱池冷却/占用中，等待 {wait_seconds:.1f} 秒后换下一个邮箱"
+                        f"（上次失败原因: {failure_reason or '未知错误'}）"
+                        + (f"；{failure_hint}" if failure_hint else ""),
+                        level="warning",
+                    )
                     if _sleep_cancelable(wait_seconds, logger.is_cancel_requested):
                         return "__cancel_requested__"
+                    continue
+                if transient_mailbox:
+                    transient_failures += 1
+                    mailbox_label = str(getattr(identity, "email", "") or released_allocation)
+                    failure_hint = _registration_failure_hint(failure_reason)
+                    logger.log(
+                        f"邮箱 {mailbox_label} 临时授权验证失败，未提交密码/验证码，"
+                        f"邮箱保持可用并重试（原因: {failure_reason or '未知错误'}）"
+                        + (f"；{failure_hint}" if failure_hint else ""),
+                        level="warning",
+                    )
+                    if transient_failures >= max_transient_retries:
+                        raise RuntimeError(failure_reason or "授权验证连续失败")
                     continue
             if account is None:
                 raise RuntimeError("注册流程未返回账号")
@@ -2125,8 +2264,12 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
             if proxy_lease is not None and is_retryable_network_error(exc):
                 proxy_lease.report_failure()
             error = str(exc)
+            failure_hint = _registration_failure_hint(error)
             logger.record_error(error)
-            logger.log(f"注册失败: {error}", level="error")
+            logger.log(
+                f"注册失败: {error}" + (f"；{failure_hint}" if failure_hint else ""),
+                level="error",
+            )
             return error
         finally:
             if platform is not None and not allocation_id:
@@ -2190,6 +2333,7 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                 cancel_pool = True
                 for future in pending:
                     future.cancel()
+                _log_proxy_traffic()
                 logger.finish(TASK_STATUS_CANCELLED, error="任务已取消")
                 return
             done, pending = wait(pending, timeout=1, return_when=FIRST_COMPLETED)
@@ -2210,11 +2354,13 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                     cancel_pool = True
                     for item in pending:
                         item.cancel()
+                    _log_proxy_traffic()
                     logger.finish(TASK_STATUS_CANCELLED, error="任务已取消")
                     return
             _fill_workers(check_mailbox=True)
     except Exception as exc:
         logger.log(f"致命错误: {exc}", level="error")
+        _log_proxy_traffic()
         logger.finish(TASK_STATUS_FAILED, error=str(exc))
         return
     finally:
@@ -2235,13 +2381,20 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
     }
     logger.set_result_data(result_data)
     logger.log(f"完成: 成功 {success} 个, 失败 {len(errors)} 个", event_type="summary")
+    _log_proxy_traffic()
     if logger.is_cancel_requested():
         logger.finish(TASK_STATUS_CANCELLED, error="任务已取消")
         return
     if success < count:
         error = errors[0] if errors else f"未达到目标注册数量: 成功 {success}/{count} 个"
-        logger.log(f"未达到目标注册数量: 成功 {success}/{count} 个", level="warning")
-        logger.finish(TASK_STATUS_FAILED, error=error)
+        failure_hint = _registration_failure_hint(error)
+        logger.log(
+            f"未达到目标注册数量: 成功 {success}/{count} 个"
+            + (f"；最后失败原因: {errors[0]}" if errors else "")
+            + (f"；{failure_hint}" if failure_hint else ""),
+            level="warning",
+        )
+        logger.finish(TASK_STATUS_FAILED, error=error + (f"；{failure_hint}" if failure_hint else ""))
         return
     logger.finish(TASK_STATUS_SUCCEEDED)
 

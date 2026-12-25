@@ -231,10 +231,17 @@ def _test_proxy(driver_type: str, extra: dict) -> dict:
 
     try:
         probe = probe_proxy(proxy, policy=WorkerProxyPolicy.from_config(extra))
+        chain_note = ""
+        try:
+            from core.proxy_chain import get_front_proxy_url
+
+            chain_note = "，经前置代理" if get_front_proxy_url() else ""
+        except Exception:
+            pass
         return {
             "ok": True,
             "message": (
-                f"代理连接成功：{_mask_proxy(proxy)}，"
+                f"代理连接成功：{_mask_proxy(proxy)}{chain_note}，"
                 f"出口 {probe.exit_ip}，延迟 {probe.latency_ms}ms"
             ),
             "proxy": _mask_proxy(proxy),

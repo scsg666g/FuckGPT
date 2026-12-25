@@ -119,15 +119,18 @@ def _extract_exit_ip(response: requests.Response) -> str:
 
 def probe_proxy(proxy_url: str, *, policy: WorkerProxyPolicy | None = None) -> ProxyProbeResult:
     """Measure HTTPS latency and discover the real exit IP through a proxy."""
+    from core.proxy_chain import chain_proxy_url
+
     policy = policy or WorkerProxyPolicy.load()
-    safe_proxy = mask_proxy_url(proxy_url)
+    effective_proxy = chain_proxy_url(proxy_url) or proxy_url
+    safe_proxy = mask_proxy_url(effective_proxy)
     failures: list[str] = []
     for endpoint in policy.preflight_urls:
         started = time.perf_counter()
         try:
             response = requests.get(
                 endpoint,
-                proxies={"http": proxy_url, "https": proxy_url},
+                proxies={"http": effective_proxy, "https": effective_proxy},
                 timeout=policy.preflight_timeout,
             )
             response.raise_for_status()
@@ -140,11 +143,14 @@ def probe_proxy(proxy_url: str, *, policy: WorkerProxyPolicy | None = None) -> P
             return ProxyProbeResult(exit_ip=exit_ip, latency_ms=latency_ms, endpoint=endpoint)
         except Exception as exc:
             error_type = type(exc).__name__
-            safe_message = str(exc or "").replace(str(proxy_url or ""), safe_proxy)
-            parsed_proxy = urlsplit(proxy_url)
-            for secret in (parsed_proxy.username, parsed_proxy.password):
-                if secret:
-                    safe_message = safe_message.replace(secret, "***")
+            safe_message = str(exc or "")
+            for raw in {str(proxy_url or ""), str(effective_proxy or "")}:
+                if raw:
+                    safe_message = safe_message.replace(raw, safe_proxy)
+            for parsed_proxy in (urlsplit(str(proxy_url or "")), urlsplit(str(effective_proxy or ""))):
+                for secret in (parsed_proxy.username, parsed_proxy.password):
+                    if secret:
+                        safe_message = safe_message.replace(secret, "***")
             failures.append(f"{urlsplit(endpoint).hostname or endpoint}: {error_type}: {safe_message}")
     raise ProxyProbeError("；".join(failures) or "代理预检失败")
 
@@ -157,9 +163,11 @@ class ProxyLease:
         key: str,
         scope_id: str,
         probe: ProxyProbeResult | None = None,
+        upstream_url: str = "",
     ):
         self.manager = manager
         self.url = url
+        self.upstream_url = upstream_url or url
         self.key = key
         self.scope_id = scope_id
         self.probe = probe
@@ -169,7 +177,7 @@ class ProxyLease:
         try:
             from core.proxy_pool import proxy_pool
 
-            proxy_pool.report_success(self.url)
+            proxy_pool.report_success(self.upstream_url)
         except Exception:
             pass
 
@@ -177,7 +185,7 @@ class ProxyLease:
         try:
             from core.proxy_pool import proxy_pool
 
-            proxy_pool.report_fail(self.url)
+            proxy_pool.report_fail(self.upstream_url)
         except Exception:
             pass
 
@@ -273,7 +281,17 @@ class WorkerProxyManager:
                                 f"代理预检成功: 节点={key}，出口={probe.exit_ip}，"
                                 f"延迟={probe.latency_ms}ms"
                             )
-                        return ProxyLease(self, proxy, key, scope_id, probe)
+                        from core.proxy_chain import chain_proxy_url
+
+                        effective_proxy = chain_proxy_url(proxy) or proxy
+                        return ProxyLease(
+                            self,
+                            effective_proxy,
+                            key,
+                            scope_id,
+                            probe,
+                            upstream_url=proxy,
+                        )
             if duplicate:
                 last_reason = f"提取到重复代理节点 {key}"
             if callable(log_fn):

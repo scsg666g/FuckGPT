@@ -1575,35 +1575,143 @@ def test_protocol_registration_accepts_current_chatgpt_otp_subjects():
     assert adapter.otp_spec.keyword == ""
 
 
-def test_sentinel_headers_include_vm_and_session_observer_tokens():
+def test_protocol_session_result_prefers_browser_context_json():
+    class _Cookies:
+        def get(self, _key):
+            return None
+
+        def get_dict(self):
+            return {"__Secure-next-auth.session-token": "cookie-1"}
+
+    class _Runtime:
+        def __init__(self):
+            self.urls = []
+
+        def fetch_json(self, url):
+            self.urls.append(url)
+            return {
+                "accessToken": "header.payload.signature",
+                "sessionToken": "session-browser",
+                "account": {"id": "acc-browser"},
+                "expires": "2026-12-31T00:00:00Z",
+            }
+
+    class _Session:
+        def __init__(self):
+            self.cookies = _Cookies()
+            self.urls = []
+
+        def get(self, url, **_kwargs):
+            self.urls.append(url)
+            raise AssertionError("browser session fetch succeeded; curl should not be called")
+
+    session = _Session()
+    worker = ChatGPTProtocolRegister(
+        session=session,
+        sentinel_runtime=False,
+        otp_callback=lambda: "",
+    )
+    runtime = _Runtime()
+
+    result = worker._session_result("user@example.com", "pass", runtime)
+
+    assert runtime.urls == ["https://chatgpt.com/api/auth/session"]
+    assert session.urls == []
+    assert result["account_id"] == "acc-browser"
+    assert result["session_token"] == "session-browser"
+    assert result["cookies"]["__Secure-next-auth.session-token"] == "cookie-1"
+
+
+def test_protocol_session_result_falls_back_to_curl_when_browser_returns_html():
+    class _Cookies:
+        def get(self, _key):
+            return None
+
+        def get_dict(self):
+            return {"__Secure-next-auth.session-token": "cookie-1"}
+
+    class _Runtime:
+        def fetch_json(self, _url):
+            raise RuntimeError("浏览器上下文返回 HTML 而非 JSON: <html>Just a moment</html>")
+
+    class _Session:
+        def __init__(self):
+            self.cookies = _Cookies()
+            self.urls = []
+
+        def get(self, url, **_kwargs):
+            self.urls.append(url)
+            return _FakeResponse(
+                payload={
+                    "accessToken": "header.payload.signature",
+                    "sessionToken": "session-curl",
+                    "account": {"id": "acc-curl"},
+                    "expires": "2026-12-31T00:00:00Z",
+                }
+            )
+
+    session = _Session()
+    logs = []
+    worker = ChatGPTProtocolRegister(
+        session=session,
+        log_fn=logs.append,
+        sentinel_runtime=False,
+        otp_callback=lambda: "",
+    )
+
+    result = worker._session_result("user@example.com", "pass", _Runtime())
+
+    assert session.urls == ["https://chatgpt.com/api/auth/session"]
+    assert result["account_id"] == "acc-curl"
+    assert result["session_token"] == "session-curl"
+    assert any("回退协议请求" in message for message in logs)
+
+
+def test_sentinel_headers_delegate_to_browser_runtime_official_sdk():
     class _FakeRuntime:
-        def vm_tokens(self, chat_req, cached_proof):
-            return {"t": "turnstile-proof", "so": "observer-proof"}
+        def __init__(self):
+            self.device_ids = []
+            self.flows = []
+
+        def set_device_id(self, device_id):
+            self.device_ids.append(device_id)
+
+        def token_headers(self, flow):
+            self.flows.append(flow)
+            return {
+                "openai-sentinel-token": json.dumps(
+                    {
+                        "p": "proof",
+                        "t": "turnstile-proof",
+                        "c": "challenge",
+                        "id": "device-1",
+                        "flow": flow,
+                    },
+                    separators=(",", ":"),
+                ),
+                "openai-sentinel-so-token": json.dumps(
+                    {
+                        "so": "observer-proof",
+                        "c": "challenge",
+                        "id": "device-1",
+                        "flow": flow,
+                    },
+                    separators=(",", ":"),
+                ),
+            }
 
     client = OpenAISentinelClient(
         session=object(),
         user_agent="test-agent",
         use_browser_runtime=True,
     )
-    client._browser_runtime = _FakeRuntime()
-    client.session = type(
-        "NoNetworkSession",
-        (),
-        {"post": lambda *args, **kwargs: None},
-    )()
+    runtime = _FakeRuntime()
+    client._browser_runtime = runtime
 
-    # Bypass the network challenge and exercise the header assembly using a
-    # deterministic VM result.
-    def fake_post(*args, **kwargs):
-        return _FakeResponse(
-            payload={
-                "token": "challenge",
-                "proofofwork": {"required": False},
-            }
-        )
-
-    client.session.post = fake_post
     headers = client.build_headers("device-1", "oauth_create_account")
+
+    assert runtime.device_ids == ["device-1"]
+    assert runtime.flows == ["oauth_create_account"]
     assert set(headers) == {
         "openai-sentinel-token",
         "openai-sentinel-so-token",
@@ -1614,20 +1722,19 @@ def test_sentinel_headers_include_vm_and_session_observer_tokens():
     assert so_token["so"] == "observer-proof"
 
 
-def test_sentinel_runtime_uses_camoufox_and_releases_it(monkeypatch):
+def test_sentinel_runtime_uses_camoufox_and_seeds_device_cookie(monkeypatch):
     events = []
-    evaluated_code = []
+    seeded = []
+
+    class _Context:
+        def add_cookies(self, cookies):
+            seeded.extend(cookies)
 
     class _Page:
-        def goto(self, *_args, **_kwargs):
-            events.append("goto")
+        url = "about:blank"
 
-        def evaluate(self, expression, *args):
-            if "typeof sdk.__D" in expression:
-                return True
-            if expression == "code => window.eval(code)":
-                evaluated_code.append(args[0])
-            return None
+        def __init__(self):
+            self.context = _Context()
 
     class _Browser:
         def new_page(self):
@@ -1646,32 +1753,47 @@ def test_sentinel_runtime_uses_camoufox_and_releases_it(monkeypatch):
         def __exit__(self, *_args):
             events.append("exit")
 
-    class _Session:
-        def get(self, *_args, **_kwargs):
-            return _FakeResponse(text="var SentinelSDK=before t.token=ye,t}({}); after")
-
     monkeypatch.setitem(
         sys.modules,
         "camoufox.sync_api",
         types.SimpleNamespace(Camoufox=_Camoufox),
     )
-    monkeypatch.setattr(_SentinelBrowserRuntime, "_sdk_code", None)
 
     runtime = _SentinelBrowserRuntime.create(
-        _Session(),
+        object(),
         user_agent="unused-by-camoufox",
         proxy="http://name:pass@127.0.0.1:8080",
+        device_id="device-xyz",
     )
     assert _Camoufox.options["headless"] is True
     assert _Camoufox.options["block_webrtc"] is True
+    assert _Camoufox.options["geoip"] is True
     assert _Camoufox.options["proxy"] == {
         "server": "http://127.0.0.1:8080",
         "username": "name",
         "password": "pass",
     }
-    assert evaluated_code
-    assert evaluated_code[0].startswith("window.__ProtocolSentinelSDK=")
-    assert "t.___n=_n,t.__Nt=Nt,t.__D=D,t.__jt=jt" in evaluated_code[0]
+    assert {
+        "name": "oai-did",
+        "value": "device-xyz",
+        "domain": "auth.openai.com",
+        "path": "/",
+    } in seeded
+
+    observed = []
+
+    def fake_browser_headers(page, flow, log):
+        observed.append((page, flow))
+        return {"openai-sentinel-token": "official-token"}
+
+    monkeypatch.setattr(
+        "platforms.chatgpt.browser_protocol_register._browser_sentinel_headers",
+        fake_browser_headers,
+    )
+    runtime._page.url = "https://auth.openai.com/email-verification?auth_page=x"
+    headers = runtime.token_headers("oauth_create_account")
+    assert headers == {"openai-sentinel-token": "official-token"}
+    assert observed[0][1] == "oauth_create_account"
 
     runtime.close()
     runtime.close()
@@ -1679,32 +1801,142 @@ def test_sentinel_runtime_uses_camoufox_and_releases_it(monkeypatch):
     assert events.count("exit") == 1
 
 
-def test_sentinel_runtime_reinstalls_isolated_sdk_when_reference_is_cleared():
-    events = []
+def test_authorize_signup_retries_cloudflare_challenge_in_same_browser(monkeypatch):
+    from platforms.chatgpt import browser_register
+
+    logs = []
+    results = [
+        ("https://auth.openai.com/oauth/authorize?x=1", True),
+        ("https://auth.openai.com/email-verification?auth_page=tok", False),
+    ]
+    calls = {"n": 0}
 
     class _Page:
-        ready = False
-
-        def evaluate(self, expression, *args):
-            if expression == "code => window.eval(code)":
-                events.append(("install", args[0]))
-                self.ready = True
-                return None
-            if "typeof sdk.__D" in expression:
-                events.append(("probe", args[0]))
-                return self.ready
-            raise AssertionError(expression)
+        url = "https://chatgpt.com/api/auth/csrf"
 
     runtime = _SentinelBrowserRuntime.__new__(_SentinelBrowserRuntime)
     runtime._page = _Page()
-    runtime._patched_sdk_code = "window.__ProtocolSentinelSDK={};"
+    runtime._log = logs.append
 
-    runtime._ensure_sdk_runtime()
+    def fake_wait(_timeout):
+        item = results[calls["n"]]
+        calls["n"] += 1
+        return item
 
-    assert events == [
-        ("probe", "__ProtocolSentinelSDK"),
-        ("install", "window.__ProtocolSentinelSDK={};"),
-        ("probe", "__ProtocolSentinelSDK"),
+    runtime._wait_leave_authorize = fake_wait
+    monkeypatch.setattr(browser_register, "_goto_with_retry", lambda *_a, **_k: None)
+
+    final_url = runtime._authorize_signup("https://auth.openai.com/oauth/authorize?x=1")
+
+    assert final_url == "https://auth.openai.com/email-verification?auth_page=tok"
+    assert calls["n"] == 2
+    assert any("重新加载授权页" in message for message in logs)
+
+
+def test_authorize_signup_raises_transient_error_when_cloudflare_stuck(monkeypatch):
+    from platforms.chatgpt import browser_register
+
+    class _Page:
+        url = "https://auth.openai.com/oauth/authorize?x=1"
+
+    runtime = _SentinelBrowserRuntime.__new__(_SentinelBrowserRuntime)
+    runtime._page = _Page()
+    runtime._log = lambda _message: None
+    runtime._wait_leave_authorize = lambda _timeout: (str(runtime._page.url), True)
+    monkeypatch.setattr(browser_register, "_goto_with_retry", lambda *_a, **_k: None)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        runtime._authorize_signup("https://auth.openai.com/oauth/authorize?x=1")
+
+    error = exc_info.value
+    assert getattr(error, "mailbox_transient", False) is True
+    assert "未提交密码/验证码" in str(error)
+    assert "Cloudflare" in str(error)
+
+
+def test_is_cloudflare_challenge_detects_just_a_moment_page():
+    class _Page:
+        url = "https://auth.openai.com/oauth/authorize?x=1"
+
+        def title(self):
+            return "Just a moment..."
+
+        def evaluate(self, *_args):
+            return "Checking your browser..."
+
+    runtime = _SentinelBrowserRuntime.__new__(_SentinelBrowserRuntime)
+    runtime._page = _Page()
+
+    assert runtime._is_cloudflare_challenge() is True
+
+
+def test_sentinel_runtime_blocks_only_heavy_and_analytics_requests():
+    class _Route:
+        def __init__(self):
+            self.actions = []
+
+        def abort(self):
+            self.actions.append("abort")
+
+        def continue_(self):
+            self.actions.append("continue")
+
+    class _Request:
+        def __init__(self, url, resource_type):
+            self.url = url
+            self.resource_type = resource_type
+
+    runtime = _SentinelBrowserRuntime.__new__(_SentinelBrowserRuntime)
+    cases = [
+        (_Request("https://auth-cdn.oaistatic.com/assets/app.js", "script"), "continue"),
+        (_Request("https://cdn.oaistatic.com/assets/app.js", "script"), "abort"),
+        (_Request("https://ab.chatgpt.com/api/events", "xhr"), "abort"),
+        (_Request("https://api.statsig.com/v1/initialize", "xhr"), "abort"),
+        (_Request("https://edgedl.me.gvt1.com/edgedl/widevine-cdm/foo.zip", "other"), "abort"),
+        (_Request("https://update.googleapis.com/service/update2", "xhr"), "abort"),
+        (_Request("https://statsig.com/v1/initialize", "xhr"), "abort"),
+        (_Request("https://auth.openai.com/font.woff2", "font"), "abort"),
+        (_Request("https://auth.openai.com/logo.png", "image"), "abort"),
+        (_Request("https://challenges.cloudflare.com/cdn-cgi/challenge-platform/script.js", "script"), "continue"),
+        (_Request("https://sentinel.openai.com/backend-api/sentinel/sdk.js", "script"), "continue"),
+    ]
+    for request, expected in cases:
+        route = _Route()
+        runtime._route_request(route, request)
+        assert route.actions == [expected], (request.url, route.actions)
+
+
+def test_sentinel_runtime_exports_browser_cookies_to_curl_session():
+    set_calls = []
+
+    class _Cookies:
+        def set(self, name, value, domain="", path="/"):
+            set_calls.append((name, value, domain, path))
+
+    class _Context:
+        def cookies(self):
+            return [
+                {"name": "__cf_bm", "value": "cf", "domain": ".openai.com", "path": "/"},
+                {"name": "_cfuvid", "value": "cf2", "domain": ".openai.com", "path": "/"},
+                {"name": "oai-did", "value": "device-1", "domain": "auth.openai.com", "path": "/"},
+                {"name": "__Secure-next-auth.state", "value": "state", "domain": ".openai.com", "path": "/"},
+            ]
+
+    class _Page:
+        def __init__(self):
+            self.context = _Context()
+
+    runtime = _SentinelBrowserRuntime.__new__(_SentinelBrowserRuntime)
+    runtime._page = _Page()
+    runtime._session = types.SimpleNamespace(cookies=_Cookies())
+
+    runtime.export_cookies()
+
+    assert set_calls == [
+        ("__cf_bm", "cf", ".openai.com", "/"),
+        ("_cfuvid", "cf2", ".openai.com", "/"),
+        ("oai-did", "device-1", "auth.openai.com", "/"),
+        ("__Secure-next-auth.state", "state", ".openai.com", "/"),
     ]
 
 

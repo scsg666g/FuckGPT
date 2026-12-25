@@ -8,12 +8,11 @@ from __future__ import annotations
 import base64
 import json
 import random
-import threading
 import time
 import uuid
 from datetime import datetime, timedelta
 from typing import Callable
-from urllib.parse import urlencode, urljoin, urlparse
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 from curl_cffi import requests
 
@@ -195,30 +194,78 @@ class _SentinelTokenGenerator:
         )
 
 
-class _SentinelBrowserRuntime:
-    """Run Sentinel in the project's Camoufox browser runtime.
+def _transient_auth_error(message: str) -> RuntimeError:
+    error = RuntimeError(message)
+    setattr(error, "mailbox_transient", True)
+    return error
 
-    Registration requests themselves remain protocol-based.  Sentinel may
-    need JavaScript/browser state for an encrypted proof; that narrow step
-    must use Camoufox, not a separate Playwright Chromium installation.
+
+class _SentinelBrowserRuntime:
+    """Hidden Camoufox context for auth initialization and Sentinel tokens.
+
+    OpenAI's authorize endpoint is protected by Cloudflare and Sentinel tokens
+    are only accepted when produced by the official SDK inside a real browser
+    context.  Registration HTTP itself remains protocol-based; this browser is
+    reused for the authorize handshake and every sentinel header.
     """
 
-    _sdk_lock = threading.Lock()
-    _sdk_code: str | None = None
-    _sdk_global = "__ProtocolSentinelSDK"
+    _BLOCKED_RESOURCE_TYPES = frozenset({"image", "media", "font"})
+    _BLOCKED_HOST_SUFFIXES = (
+        "cdn.oaistatic.com",
+        "ab.chatgpt.com",
+        "statsig.com",
+        "statsigapi.net",
+        "sentry.io",
+        "segment.io",
+        "segment.com",
+        "datadoghq.com",
+        "browser-intake-datadoghq.com",
+        "amplitude.com",
+        "google-analytics.com",
+        "googletagmanager.com",
+        "doubleclick.net",
+        "facebook.net",
+        "intercom.io",
+        "intercomcdn.com",
+        "featuregates.org",
+        "growthbook.io",
+        "posthog.com",
+        "mixpanel.com",
+        "gvt1.com",
+        "gvt2.com",
+        "update.googleapis.com",
+        "dl.google.com",
+        "safebrowsing.googleapis.com",
+        "shavar.services.mozilla.com",
+        "firefox.settings.services.mozilla.com",
+        "aus5.mozilla.org",
+    )
 
-    def __init__(self, session, *, user_agent: str, proxy: str | None):
+    def __init__(
+        self,
+        session,
+        *,
+        user_agent: str,
+        proxy: str | None,
+        device_id: str = "",
+        log_fn: Callable[[str], None] | None = None,
+    ):
+        from camoufox import DefaultAddons
         from camoufox.sync_api import Camoufox
 
         del user_agent  # Camoufox supplies a coherent browser fingerprint.
+        self._session = session
+        self._log = log_fn or (lambda _message: None)
+        self._device_id = str(device_id or "").strip()
+        self._strict_asset_blocking = False
         self._camoufox = None
         self._browser = None
         self._page = None
-        self._patched_sdk_code = ""
         launch_options = {
             "headless": True,
             "locale": "en-US",
             "block_webrtc": True,
+            "exclude_addons": [DefaultAddons.UBO],
         }
         if proxy:
             parsed_proxy = urlparse(proxy)
@@ -234,81 +281,52 @@ class _SentinelBrowserRuntime:
                 if parsed_proxy.password:
                     proxy_config["password"] = parsed_proxy.password
                 launch_options["proxy"] = proxy_config
+                launch_options["geoip"] = True
             else:
                 launch_options["proxy"] = {"server": proxy}
 
-        # Keep the context manager alive for the complete Sentinel session.
+        # Keep the context manager alive for the whole registration attempt.
         # Camoufox guarantees that a failed launch releases its Sync API loop.
         self._camoufox = Camoufox(**launch_options)
         self._browser = self._camoufox.__enter__()
         self._page = self._browser.new_page()
+        self._seed_device_id(self._device_id)
+        self._install_resource_blocking()
+
+    def _install_resource_blocking(self) -> None:
         try:
-            self._page.goto(
-                f"{OPENAI_AUTH}/about-you",
-                wait_until="domcontentloaded",
-                timeout=30_000,
-            )
+            self._page.route("**/*", self._route_request)
         except Exception:
-            self._page.goto("https://auth.openai.com/about-you", wait_until="domcontentloaded")
+            pass
 
-        with self._sdk_lock:
-            if self._sdk_code is None:
-                response = session.get(SENTINEL_SDK_URL, timeout=30)
-                if getattr(response, "status_code", 0) >= 400:
-                    raise RuntimeError(
-                        f"Sentinel SDK 获取失败: HTTP {response.status_code}"
-                    )
-                code = str(getattr(response, "text", "") or "")
-                if not code:
-                    raise RuntimeError("Sentinel SDK 返回为空")
-                self.__class__._sdk_code = code
-            sdk_code = self._sdk_code
-        hook = "t.token=ye,t}({});"
-        replacement = (
-            "t.___n=_n,t.__Nt=Nt,t.__D=D,t.__jt=jt,"
-            "t.token=ye,t}({});"
-        )
-        if hook not in sdk_code:
-            raise RuntimeError("Sentinel SDK 内部接口发生变化，无法生成 VM token")
-        sdk_declaration = "var SentinelSDK="
-        if sdk_declaration not in sdk_code:
-            raise RuntimeError("Sentinel SDK 全局声明发生变化，无法安装 VM token 运行时")
-        patched_sdk_code = sdk_code.replace(hook, replacement).replace(
-            sdk_declaration,
-            f"window.{self._sdk_global}=",
-            1,
-        )
-        self._patched_sdk_code = patched_sdk_code
-        self._install_sdk_runtime()
-
-    def _sdk_runtime_ready(self) -> bool:
-        return bool(
-            self._page.evaluate(
-                """globalName => {
-                    const sdk = window[globalName];
-                    return Boolean(
-                        sdk
-                        && typeof sdk === "object"
-                        && typeof sdk.token === "function"
-                        && typeof sdk.__D === "function"
-                        && typeof sdk.___n === "function"
-                    );
-                }""",
-                self._sdk_global,
-            )
-        )
-
-    def _install_sdk_runtime(self) -> None:
-        self._page.evaluate("code => window.eval(code)", self._patched_sdk_code)
-        if not self._sdk_runtime_ready():
-            raise RuntimeError("Sentinel SDK 初始化失败：内部 VM 接口缺失")
-
-    def _ensure_sdk_runtime(self) -> None:
-        # The auth page loads its own public Sentinel SDK after DOMContentLoaded.
-        # Keep the patched runtime under a private global and reinstall it if page
-        # scripts or a navigation ever clear that isolated reference.
-        if not self._sdk_runtime_ready():
-            self._install_sdk_runtime()
+    def _route_request(self, route, request) -> None:
+        try:
+            resource_type = str(getattr(request, "resource_type", "") or "").lower()
+            url = str(getattr(request, "url", "") or "")
+            host = str(urlparse(url).hostname or "").lower()
+            if resource_type in self._BLOCKED_RESOURCE_TYPES:
+                route.abort()
+                return
+            if host and (
+                host in self._BLOCKED_HOST_SUFFIXES
+                or any(host.endswith(f".{suffix}") for suffix in self._BLOCKED_HOST_SUFFIXES)
+            ):
+                route.abort()
+                return
+            if (
+                self._strict_asset_blocking
+                and resource_type in {"script", "stylesheet", "font", "image", "media"}
+                and not host.endswith("challenges.cloudflare.com")
+                and not host.endswith("hcaptcha.com")
+            ):
+                route.abort()
+                return
+            route.continue_()
+        except Exception:
+            try:
+                route.continue_()
+            except Exception:
+                pass
 
     @classmethod
     def create(cls, *args, **kwargs):
@@ -321,99 +339,352 @@ class _SentinelBrowserRuntime:
             raise
         return runtime
 
-    @staticmethod
-    def _looks_like_vm_error(value: str) -> bool:
+    def _seed_device_id(self, device_id: str) -> None:
+        value = str(device_id or "").strip()
+        if not value or self._page is None:
+            return
         try:
-            decoded = base64.b64decode(value + "=" * (-len(value) % 4)).decode(
-                "utf-8", errors="ignore"
+            from .browser_register import _seed_browser_device_id
+
+            _seed_browser_device_id(self._page, value)
+        except Exception:
+            pass
+
+    def set_device_id(self, device_id: str) -> None:
+        value = str(device_id or "").strip()
+        if not value or value == self._device_id:
+            return
+        self._device_id = value
+        self._seed_device_id(value)
+
+    def _read_csrf_from_page(self, timeout: float = 15.0) -> str:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                text = str(
+                    self._page.evaluate(
+                        "() => document.body ? (document.body.innerText || document.body.textContent || '') : ''"
+                    )
+                    or ""
+                ).strip()
+            except Exception:
+                text = ""
+            if text.startswith("{"):
+                try:
+                    payload = json.loads(text)
+                    token = str((payload or {}).get("csrfToken") or "").strip()
+                    if token:
+                        return token
+                except Exception:
+                    pass
+            try:
+                title = str(self._page.title() or "").lower()
+            except Exception:
+                title = ""
+            if "just a moment" in title or "attention required" in title:
+                time.sleep(0.5)
+                continue
+            time.sleep(0.5)
+        return ""
+
+    def _is_cloudflare_challenge(self) -> bool:
+        try:
+            current = str(self._page.url or "").lower()
+        except Exception:
+            current = ""
+        if "/cdn-cgi/challenge-platform" in current:
+            return True
+        try:
+            title = str(self._page.title() or "").lower()
+        except Exception:
+            title = ""
+        if (
+            "just a moment" in title
+            or "attention required" in title
+            or "checking your browser" in title
+        ):
+            return True
+        try:
+            text = str(
+                self._page.evaluate(
+                    "() => document.body ? (document.body.innerText || '').slice(0, 500) : ''"
+                )
+                or ""
+            ).lower()
+        except Exception:
+            text = ""
+        return (
+            "just a moment" in text
+            or "verify you are human" in text
+            or "checking your browser" in text
+        )
+
+    def _wait_leave_authorize(self, timeout: float) -> tuple[str, bool]:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                current = str(self._page.url or "")
+            except Exception:
+                current = ""
+            if current and "/oauth/authorize" not in current:
+                return current, False
+            time.sleep(0.5)
+        try:
+            current = str(self._page.url or "")
+        except Exception:
+            current = ""
+        return current, self._is_cloudflare_challenge()
+
+    def _authorize_signup(self, authorize_url: str) -> str:
+        from .browser_register import _goto_with_retry
+
+        final_url = ""
+        challenge = False
+        navigated = False
+        for attempt in range(1, 3):
+            navigated = False
+            try:
+                _goto_with_retry(
+                    self._page,
+                    authorize_url,
+                    wait_until="domcontentloaded",
+                    timeout=30_000,
+                    log=self._log,
+                )
+                navigated = True
+            except Exception as exc:
+                self._log(f"Authorize 访问失败 ({attempt}/2): {exc}")
+            if navigated:
+                final_url, challenge = self._wait_leave_authorize(30.0)
+                if final_url and "/oauth/authorize" not in final_url:
+                    self._log(f"Authorize -> {final_url[:120]}")
+                    return final_url
+                if not challenge:
+                    # 授权页已正常加载但未跳转；保留原有行为继续后续步骤。
+                    final_url = str(final_url or getattr(self._page, "url", "") or "").strip()
+                    self._log(f"Authorize -> {final_url[:120]}")
+                    return final_url
+                self._log(
+                    f"Authorize 仍停留在 Cloudflare 挑战页 ({attempt}/2)，重新加载授权页..."
+                )
+            elif attempt < 2:
+                time.sleep(1.0)
+        self._log(f"Authorize -> {str(final_url or '')[:120]}")
+        if not navigated:
+            raise _transient_auth_error(
+                "OpenAI 授权页访问失败（授权会话未建立，未提交密码/验证码）"
+            )
+        raise _transient_auth_error(
+            "OpenAI 授权页 Cloudflare 验证超时（授权会话未建立，未提交密码/验证码）"
+        )
+
+    def start_signup(self, email: str) -> str:
+        """Run the Cloudflare-protected authorize handshake in Camoufox.
+
+        Uses lightweight JSON endpoints on chatgpt.com instead of loading the
+        full SPA so registration stays fast and low-traffic.
+        """
+        from .browser_register import (
+            _get_browser_csrf_token,
+            _goto_with_retry,
+            _start_browser_signin,
+        )
+
+        self._seed_device_id(self._device_id)
+        self._log("使用浏览器上下文初始化注册授权会话...")
+        csrf_url = f"{CHATGPT_APP}/api/auth/csrf"
+        csrf_token = ""
+        for attempt in range(1, 4):
+            try:
+                _goto_with_retry(
+                    self._page,
+                    csrf_url,
+                    wait_until="domcontentloaded",
+                    timeout=30_000,
+                    log=self._log,
+                )
+            except Exception as exc:
+                self._log(f"CSRF 页访问失败 ({attempt}/3): {exc}")
+            csrf_token = self._read_csrf_from_page(timeout=12.0) or _get_browser_csrf_token(self._page)
+            if csrf_token:
+                break
+            if attempt < 3:
+                time.sleep(1.0 * attempt)
+        if not csrf_token:
+            raise RuntimeError("连续 3 次获取 CSRF token 失败")
+        self._log("已获取 CSRF token")
+
+        self._log(f"提交邮箱: {email}")
+        authorize_url = _start_browser_signin(self._page, email, self._device_id, csrf_token)
+        if not authorize_url:
+            raise RuntimeError("提交邮箱失败，未获取 authorize URL")
+
+        final_url = self._authorize_signup(authorize_url)
+        self.export_cookies()
+        return final_url
+
+    def export_cookies(self) -> None:
+        """Copy browser cookies (including Cloudflare clearance) into the curl session."""
+        try:
+            cookies = self._page.context.cookies()
+        except Exception:
+            return
+        for item in cookies or []:
+            name = str(item.get("name") or "").strip()
+            value = item.get("value")
+            if not name or value is None:
+                continue
+            domain = str(item.get("domain") or "").strip()
+            path = str(item.get("path") or "/").strip() or "/"
+            try:
+                self._session.cookies.set(name, str(value), domain=domain, path=path)
+            except Exception:
+                try:
+                    self._session.cookies.set(name, str(value))
+                except Exception:
+                    pass
+
+    def _ensure_auth_page(self) -> None:
+        try:
+            current = str(getattr(self._page, "url", "") or "").lower()
+        except Exception:
+            current = ""
+        if "auth.openai.com" in current:
+            return
+        try:
+            self._page.goto(
+                f"{OPENAI_AUTH}/about-you",
+                wait_until="domcontentloaded",
+                timeout=30_000,
             )
         except Exception:
-            return False
-        lowered = decoded.lower()
-        return "syntaxerror" in lowered or "typeerror" in lowered or "error:" in lowered
-
-    def vm_tokens(self, chat_req: dict, cached_proof: str) -> dict[str, str]:
-        self._ensure_sdk_runtime()
-        result = self._page.evaluate(
-            """async ({ chatReq, cachedProof, globalName }) => {
-                const sdk = window[globalName];
-                sdk.__D(chatReq, cachedProof);
-                const turnstile = chatReq.turnstile || {};
-                const t = turnstile.dx
-                    ? await sdk.___n(chatReq, turnstile.dx)
-                    : null;
-                let so = null;
-                const observer = chatReq.so || {};
-                if (observer.collector_dx && typeof sdk.__Nt === "function") {
-                    so = await sdk.__Nt(observer.collector_dx);
-                }
-                let soFallback = null;
-                if (observer.snapshot_dx && typeof sdk.__jt === "function") {
-                    soFallback = await sdk.__jt(observer.snapshot_dx, cachedProof);
-                }
-                return { t, so, soFallback };
-            }""",
-            {
-                "chatReq": chat_req,
-                "cachedProof": cached_proof,
-                "globalName": self._sdk_global,
-            },
-        )
-        t_value = str((result or {}).get("t") or "")
-        if (chat_req.get("turnstile", {}).get("required") and not t_value):
-            raise RuntimeError("Sentinel Turnstile VM 未生成 t token")
-        so_value = str((result or {}).get("so") or "")
-        if so_value and self._looks_like_vm_error(so_value):
-            so_value = ""
-        if not so_value:
-            fallback = str((result or {}).get("soFallback") or "")
-            if fallback and not self._looks_like_vm_error(fallback):
-                so_value = fallback
-        return {"t": t_value, "so": so_value}
+            try:
+                self._page.goto(
+                    "https://auth.openai.com/about-you",
+                    wait_until="domcontentloaded",
+                )
+            except Exception:
+                pass
 
     def token_headers(self, flow: str) -> dict[str, str]:
-        self._ensure_sdk_runtime()
-        result = self._page.evaluate(
-            """async ({ flow, globalName }) => {
-                const sdk = window[globalName];
-                const token = await sdk.token(flow);
-                let so = null;
-                if (typeof sdk.sessionObserverToken === "function") {
-                    so = await sdk.sessionObserverToken(flow);
-                }
-                return { token, so };
-            }""",
-            {"flow": flow, "globalName": self._sdk_global},
-        )
-        token = result.get("token") if isinstance(result, dict) else None
-        if isinstance(token, str):
-            try:
-                token = json.loads(token)
-            except json.JSONDecodeError as exc:
-                raise RuntimeError("Sentinel SDK 返回的 token 不是 JSON") from exc
-        if not isinstance(token, dict):
-            raise RuntimeError("Sentinel SDK 未返回 token")
-        missing = [
-            key for key in ("p", "t", "c", "id", "flow")
-            if not str(token.get(key) or "")
-        ]
-        if missing:
-            raise RuntimeError("Sentinel token 缺少字段: " + ", ".join(missing))
+        from .browser_protocol_register import _browser_sentinel_headers
 
-        headers = {
-            "openai-sentinel-token": json.dumps(token, separators=(",", ":")),
-        }
-        so = result.get("so") if isinstance(result, dict) else None
-        if isinstance(so, str):
-            try:
-                so = json.loads(so)
-            except json.JSONDecodeError:
-                so = None
-        if isinstance(so, dict) and so:
-            headers["openai-sentinel-so-token"] = json.dumps(
-                so, separators=(",", ":")
+        self._ensure_auth_page()
+        return _browser_sentinel_headers(self._page, flow, self._log)
+
+    def sync_cookies_from_session(self) -> None:
+        """Copy the curl session cookies into the browser context."""
+        try:
+            jar = list(self._session.cookies.jar)
+        except Exception:
+            jar = []
+        entries = []
+        for cookie in jar:
+            name = str(getattr(cookie, "name", "") or "").strip()
+            value = getattr(cookie, "value", None)
+            domain = str(getattr(cookie, "domain", "") or "").strip()
+            if not name or value is None or not domain:
+                continue
+            entries.append(
+                {
+                    "name": name,
+                    "value": str(value),
+                    "domain": domain,
+                    "path": str(getattr(cookie, "path", "/") or "/"),
+                }
             )
-        return headers
+        if not entries:
+            return
+        try:
+            self._page.context.add_cookies(entries)
+        except Exception:
+            for entry in entries:
+                try:
+                    self._page.context.add_cookies([entry])
+                except Exception:
+                    pass
+
+    def complete_oauth_callback(self, callback_url: str) -> None:
+        """Follow the OAuth callback in Camoufox so Cloudflare/session cookies settle."""
+        from .browser_register import _goto_with_retry
+
+        # The account already exists at this point; only cookies and the
+        # session JSON are needed, so skip SPA bundles and static assets.
+        self._strict_asset_blocking = True
+        self.sync_cookies_from_session()
+        try:
+            _goto_with_retry(
+                self._page,
+                callback_url,
+                wait_until="domcontentloaded",
+                timeout=30_000,
+                log=self._log,
+            )
+        except Exception:
+            try:
+                self._page.goto(callback_url, wait_until="domcontentloaded", timeout=30_000)
+            except Exception:
+                pass
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            try:
+                current = str(self._page.url or "")
+            except Exception:
+                current = ""
+            if "chatgpt.com" in current and "/api/auth/callback" not in current:
+                break
+            time.sleep(0.5)
+        self.export_cookies()
+
+    def fetch_json(self, url: str) -> dict:
+        """GET a JSON endpoint inside the browser context (Cloudflare-safe)."""
+        self._strict_asset_blocking = True
+        self.sync_cookies_from_session()
+        try:
+            self._page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+        except Exception:
+            try:
+                self._page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+            except Exception:
+                pass
+        deadline = time.time() + 15
+        text = ""
+        while time.time() < deadline:
+            try:
+                text = str(
+                    self._page.evaluate(
+                        "() => document.body ? (document.body.innerText || document.body.textContent || '') : ''"
+                    )
+                    or ""
+                ).strip()
+            except Exception:
+                text = ""
+            if text.startswith("{") and text.endswith("}"):
+                break
+            try:
+                title = str(self._page.title() or "").lower()
+            except Exception:
+                title = ""
+            if (
+                "just a moment" not in title
+                and "attention required" not in title
+                and text
+                and not text.lstrip().startswith("<")
+            ):
+                break
+            time.sleep(0.5)
+        if not text:
+            raise RuntimeError("浏览器上下文未返回 JSON 响应")
+        if text.lstrip().startswith("<"):
+            raise RuntimeError(f"浏览器上下文返回 HTML 而非 JSON: {text[:120]}")
+        try:
+            payload = json.loads(text)
+        except Exception as exc:
+            raise RuntimeError(f"浏览器上下文返回非 JSON 数据: {text[:120]}") from exc
+        if not isinstance(payload, dict):
+            raise RuntimeError("浏览器上下文返回的 JSON 不是对象")
+        self.export_cookies()
+        return payload
 
     def close(self) -> None:
         runtime = getattr(self, "_camoufox", None)
@@ -435,69 +706,31 @@ class OpenAISentinelClient:
         user_agent: str,
         proxy: str | None = None,
         use_browser_runtime: bool = True,
+        log_fn: Callable[[str], None] | None = None,
     ):
         self.session = session
         self.user_agent = user_agent
         self.proxy = proxy
         self.use_browser_runtime = use_browser_runtime
+        self.log_fn = log_fn
         self._browser_runtime: _SentinelBrowserRuntime | None = None
+
+    def browser_runtime(self, device_id: str) -> _SentinelBrowserRuntime:
+        if self._browser_runtime is None:
+            self._browser_runtime = _SentinelBrowserRuntime.create(
+                self.session,
+                user_agent=self.user_agent,
+                proxy=self.proxy,
+                device_id=device_id,
+                log_fn=self.log_fn,
+            )
+        else:
+            self._browser_runtime.set_device_id(device_id)
+        return self._browser_runtime
 
     def build_headers(self, device_id: str, flow: str) -> dict[str, str]:
         if self.use_browser_runtime:
-            generator = _SentinelTokenGenerator(self.user_agent)
-            proof = generator.requirements()
-            response = self.session.post(
-                SENTINEL_REQ_URL,
-                data=json.dumps({"p": proof, "id": device_id, "flow": flow}),
-                headers={
-                    "accept": "*/*",
-                    "content-type": "text/plain;charset=UTF-8",
-                    "origin": SENTINEL_BASE,
-                    "referer": SENTINEL_FRAME_URL,
-                },
-            )
-            chat_req = _response_json(response)
-            challenge = str(chat_req.get("token") or "").strip()
-            if getattr(response, "status_code", 0) >= 400 or not challenge:
-                raise RuntimeError(
-                    f"Sentinel challenge 获取失败: {_response_error(response, chat_req)}"
-                )
-            if self._browser_runtime is None:
-                self._browser_runtime = _SentinelBrowserRuntime.create(
-                    self.session,
-                    user_agent=self.user_agent,
-                    proxy=self.proxy,
-                )
-            vm = self._browser_runtime.vm_tokens(chat_req, proof)
-            pow_info = chat_req.get("proofofwork") or {}
-            if pow_info.get("required") and pow_info.get("seed"):
-                enforcement = generator.enforcement(
-                    str(pow_info.get("seed") or ""),
-                    str(pow_info.get("difficulty") or "0"),
-                )
-            else:
-                enforcement = proof
-            token = {
-                "p": enforcement,
-                "t": vm.get("t") or "",
-                "c": challenge,
-                "id": device_id,
-                "flow": flow,
-            }
-            headers = {
-                "openai-sentinel-token": json.dumps(token, separators=(",", ":"))
-            }
-            if vm.get("so"):
-                so_token = {
-                    "so": vm["so"],
-                    "c": challenge,
-                    "id": device_id,
-                    "flow": flow,
-                }
-                headers["openai-sentinel-so-token"] = json.dumps(
-                    so_token, separators=(",", ":")
-                )
-            return headers
+            return self.browser_runtime(device_id).token_headers(flow)
         return {"openai-sentinel-token": self._build_legacy_header(device_id, flow)}
 
     def build_header(self, device_id: str, flow: str) -> str:
@@ -568,6 +801,8 @@ class ChatGPTProtocolRegister:
         self.otp_callback = otp_callback
         self.log = log_fn or (lambda _message: None)
         self.cancel_check = cancel_check or (lambda: False)
+        self.sentinel_runtime = bool(sentinel_runtime)
+        self._auth_page_url = ""
         if session is None:
             kwargs = {"impersonate": impersonate, "timeout": 60}
             if self.proxy:
@@ -579,6 +814,7 @@ class ChatGPTProtocolRegister:
             user_agent=self.user_agent,
             proxy=self.proxy,
             use_browser_runtime=sentinel_runtime,
+            log_fn=self.log,
         )
         self.device_id = str(uuid.uuid4())
 
@@ -595,6 +831,42 @@ class ChatGPTProtocolRegister:
             "user-agent": self.user_agent,
         }
 
+    def _browser_runtime(self) -> _SentinelBrowserRuntime | None:
+        if not self.sentinel_runtime:
+            return None
+        return self.sentinel.browser_runtime(self.device_id)
+
+    def _sync_device_id(self) -> str:
+        try:
+            cookie_device_id = str(self.session.cookies.get("oai-did") or "").strip()
+            if cookie_device_id:
+                self.device_id = cookie_device_id
+        except Exception:
+            pass
+        return self.device_id
+
+    @staticmethod
+    def _auth_page_token(url: str) -> str:
+        try:
+            values = parse_qs(urlparse(str(url or "")).query)
+            return str((values.get("auth_page") or [""])[0] or "").strip()
+        except Exception:
+            return ""
+
+    def _auth_scoped_url(self, current_url: str, target: str) -> str:
+        url = urljoin(OPENAI_AUTH, str(target or "").strip())
+        token = self._auth_page_token(current_url)
+        if token and "auth_page=" not in url:
+            sep = "&" if "?" in url else "?"
+            url = f"{url}{sep}{urlencode({'auth_page': token})}"
+        return url
+
+    def _remember_auth_url(self, response, fallback: str = "") -> str:
+        url = str(getattr(response, "url", "") or "").strip() or str(fallback or "").strip()
+        if url:
+            self._auth_page_url = url
+        return url
+
     def _follow_authorize_chain(self, location: str) -> str:
         current = str(location or "").strip()
         for _ in range(15):
@@ -609,8 +881,15 @@ class ChatGPTProtocolRegister:
             current = next_url
         raise RuntimeError("OpenAI 授权重定向次数过多")
 
-    def _initialize_signup(self, email: str) -> str:
+    def _initialize_signup(self, email: str, browser_runtime=None) -> str:
         self.log("初始化 ChatGPT 协议注册会话...")
+        if browser_runtime is not None:
+            final_url = browser_runtime.start_signup(email)
+            self._sync_device_id()
+            if not final_url:
+                raise RuntimeError("OpenAI 注册授权初始化失败: 未获取到授权跳转地址")
+            self._auth_page_url = final_url
+            return final_url
         response = self.session.get(CHATGPT_APP, allow_redirects=True)
         if getattr(response, "status_code", 0) >= 400:
             raise RuntimeError(f"ChatGPT 首页访问失败: {_response_error(response)}")
@@ -662,41 +941,55 @@ class ChatGPTProtocolRegister:
                 self.device_id = cookie_device_id
         except Exception:
             pass
+        self._auth_page_url = final_url
         return final_url
 
-    def _prepare_password_registration(self, email: str, password: str, referer: str) -> None:
-        password_url = f"{OPENAI_AUTH}/create-account/password"
+    def _prepare_password_registration(self, email: str, password: str, referer: str) -> str:
+        current_auth_url = str(referer or self._auth_page_url or "").strip()
+        password_url = self._auth_scoped_url(current_auth_url, "/create-account/password")
         response = self.session.get(
             password_url,
             headers={
-                "referer": str(referer or f"{OPENAI_AUTH}/email-verification"),
+                "referer": str(current_auth_url or f"{OPENAI_AUTH}/email-verification"),
                 "user-agent": self.user_agent,
             },
             allow_redirects=True,
         )
         if getattr(response, "status_code", 0) >= 400:
             raise RuntimeError(f"ChatGPT 密码设置页访问失败: {_response_error(response)}")
+        current_auth_url = self._remember_auth_url(response, password_url)
+        self._sync_device_id()
 
         password_result = self._register_password(email, password)
         continue_url = str(password_result.get("continue_url") or "").strip()
         if not continue_url:
             raise RuntimeError("设置 ChatGPT 密码成功但缺少验证码跳转地址")
+        otp_send_url = urljoin(OPENAI_AUTH, continue_url)
         response = self.session.get(
-            urljoin(OPENAI_AUTH, continue_url),
+            otp_send_url,
             headers={
-                "referer": password_url,
+                "referer": current_auth_url or password_url,
                 "user-agent": self.user_agent,
             },
             allow_redirects=True,
         )
         if getattr(response, "status_code", 0) >= 400:
             raise RuntimeError(f"ChatGPT 验证码发送失败: {_response_error(response)}")
+        self._sync_device_id()
+        return self._remember_auth_url(response, otp_send_url)
 
-    def _validate_otp(self, code: str) -> dict:
+    def _validate_otp(self, code: str, referer: str = "") -> dict:
+        self._sync_device_id()
+        headers = self._common_headers(
+            referer or self._auth_page_url or f"{OPENAI_AUTH}/email-verification"
+        )
+        headers.update(
+            self.sentinel.build_headers(self.device_id, "email_otp_validate")
+        )
         response = self.session.post(
             OPENAI_API_ENDPOINTS["validate_otp"],
             json={"code": code},
-            headers=self._common_headers(f"{OPENAI_AUTH}/email-verification"),
+            headers=headers,
         )
         payload = _response_json(response)
         if getattr(response, "status_code", 0) >= 400 or payload.get("error"):
@@ -704,7 +997,10 @@ class ChatGPTProtocolRegister:
         return payload
 
     def _register_password(self, email: str, password: str) -> dict:
-        headers = self._common_headers(f"{OPENAI_AUTH}/create-account/password")
+        self._sync_device_id()
+        headers = self._common_headers(
+            self._auth_page_url or f"{OPENAI_AUTH}/create-account/password"
+        )
         headers.update(self.sentinel.build_headers(
             self.device_id,
             "username_password_create",
@@ -719,13 +1015,16 @@ class ChatGPTProtocolRegister:
             raise RuntimeError(f"设置 ChatGPT 密码失败: {_response_error(response, payload)}")
         return payload
 
-    def _create_account(self, name: str, birthdate: str) -> dict:
+    def _create_account(self, name: str, birthdate: str, referer: str = "") -> dict:
         last_error = ""
         for attempt in range(3):
             self._check_cancelled()
             # Generate a fresh Sentinel proof for each retry.  Reusing a
             # rejected proof makes registration_disallowed retries ineffective.
-            headers = self._common_headers(f"{OPENAI_AUTH}/about-you")
+            self._sync_device_id()
+            headers = self._common_headers(
+                referer or self._auth_page_url or f"{OPENAI_AUTH}/about-you"
+            )
             headers.update(
                 self.sentinel.build_headers(self.device_id, "oauth_create_account")
             )
@@ -744,12 +1043,47 @@ class ChatGPTProtocolRegister:
             time.sleep(2)
         raise RuntimeError(f"创建 ChatGPT 账号失败: {last_error}")
 
-    def _session_result(self, email: str, password: str) -> dict:
-        response = self.session.get(f"{CHATGPT_APP}/api/auth/session")
-        payload = _response_json(response)
-        access_token = str(payload.get("accessToken") or "").strip()
-        if getattr(response, "status_code", 0) != 200 or not access_token:
-            raise RuntimeError(f"注册完成但获取 ChatGPT session 失败: {_response_error(response, payload)}")
+    def _session_result(
+        self,
+        email: str,
+        password: str,
+        browser_runtime: _SentinelBrowserRuntime | None = None,
+    ) -> dict:
+        response = None
+        payload: dict = {}
+        access_token = ""
+        browser_error = ""
+        if browser_runtime is not None:
+            try:
+                payload = browser_runtime.fetch_json(f"{CHATGPT_APP}/api/auth/session")
+                access_token = str(payload.get("accessToken") or "").strip()
+            except Exception as exc:
+                browser_error = str(exc)
+                self.log(f"浏览器上下文获取 session 失败，回退协议请求: {browser_error}")
+                payload = {}
+                access_token = ""
+        if not access_token:
+            for attempt in range(3):
+                response = self.session.get(f"{CHATGPT_APP}/api/auth/session")
+                payload = _response_json(response)
+                access_token = str(payload.get("accessToken") or "").strip()
+                if getattr(response, "status_code", 0) == 200 and access_token:
+                    break
+                if attempt < 2:
+                    time.sleep(1)
+        if not access_token:
+            if response is not None:
+                detail = _response_error(response, payload)
+            else:
+                detail = browser_error or "未返回 accessToken"
+            extra = (
+                f"；浏览器重试失败: {browser_error}"
+                if browser_error and browser_error != detail
+                else ""
+            )
+            raise RuntimeError(
+                f"注册完成但获取 ChatGPT session 失败: {detail}{extra}"
+            )
         account = payload.get("account") if isinstance(payload.get("account"), dict) else {}
         claims = _decode_jwt_payload(access_token)
         auth_claims = claims.get("https://api.openai.com/auth")
@@ -787,36 +1121,46 @@ class ChatGPTProtocolRegister:
         self._check_cancelled()
         self.log(f"开始 ChatGPT 协议注册: {email}")
         try:
-            authorize_url = self._initialize_signup(email)
-            self._prepare_password_registration(email, password, authorize_url)
+            browser_runtime = self._browser_runtime()
+            authorize_url = self._initialize_signup(email, browser_runtime)
+            otp_page_url = self._prepare_password_registration(email, password, authorize_url)
             self.log("ChatGPT 登录密码设置成功，验证码已触发")
             self.log("等待 Outlook 验证码...")
             code = str(self.otp_callback() or "").strip()
             if not code:
                 raise RuntimeError("未收到 Outlook 验证码")
-            validation = self._validate_otp(code)
+            validation = self._validate_otp(code, otp_page_url)
             self.log("邮箱验证码校验通过")
-            continue_url = str(validation.get("continue_url") or "").strip()
-            if continue_url:
-                self.session.get(
-                    urljoin(OPENAI_AUTH, continue_url),
-                    headers={
-                        "referer": f"{OPENAI_AUTH}/email-verification",
-                        "user-agent": self.user_agent,
-                    },
-                    allow_redirects=True,
+            continue_url = str(validation.get("continue_url") or "/about-you").strip()
+            about_url = urljoin(OPENAI_AUTH, continue_url)
+            about_response = self.session.get(
+                about_url,
+                headers={
+                    "referer": otp_page_url or f"{OPENAI_AUTH}/email-verification",
+                    "user-agent": self.user_agent,
+                },
+                allow_redirects=True,
+            )
+            if getattr(about_response, "status_code", 0) >= 400:
+                raise RuntimeError(
+                    f"ChatGPT 资料页访问失败: {_response_error(about_response)}"
                 )
+            about_final_url = self._remember_auth_url(about_response, about_url)
             name, birthdate = _random_profile()
-            created = self._create_account(name, birthdate)
+            created = self._create_account(name, birthdate, about_final_url)
             self.log("ChatGPT 账号资料创建成功")
             callback_url = str(created.get("continue_url") or "").strip()
-            if callback_url:
+            resolved_callback = urljoin(OPENAI_AUTH, callback_url) if callback_url else ""
+            if browser_runtime is not None and resolved_callback:
+                self.log("跟随 OAuth callback 完成登录...")
+                browser_runtime.complete_oauth_callback(resolved_callback)
+            elif resolved_callback:
                 self.session.get(
-                    urljoin(OPENAI_AUTH, callback_url),
+                    resolved_callback,
                     headers={"user-agent": self.user_agent},
                     allow_redirects=True,
                 )
-            result = self._session_result(email, password)
+            result = self._session_result(email, password, browser_runtime)
             self.log("ChatGPT 协议注册完成并已获取 session")
             return result
         finally:
