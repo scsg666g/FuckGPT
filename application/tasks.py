@@ -1062,8 +1062,11 @@ def _build_platform_instance(
     extra["mailbox_proxy"] = mailbox_proxy or ""
     extra["_task_id"] = str(task_id or "")
     extra["_subtask_id"] = str(subtask_id or "")
+    round_suffix = str(extra.get("_registration_round") or "").strip()
     extra["_registration_attempt_id"] = (
-        f"{task_id}:{subtask_id}" if task_id and subtask_id else ""
+        f"{task_id}:{subtask_id}:{round_suffix}"
+        if task_id and subtask_id and round_suffix
+        else (f"{task_id}:{subtask_id}" if task_id and subtask_id else "")
     )
     config = RegisterConfig(
         executor_type=executor_type,
@@ -1695,6 +1698,16 @@ def _bounded_int(value: Any, default: int, *, minimum: int = 1, maximum: int | N
     return result
 
 
+def _sleep_cancelable(seconds: float, cancel_check: Callable[[], bool]) -> bool:
+    """Sleep up to ``seconds`` while polling cancellation; return True if cancelled."""
+    deadline = time.monotonic() + max(float(seconds or 0), 0.0)
+    while time.monotonic() < deadline:
+        if cancel_check():
+            return True
+        time.sleep(min(0.2, max(deadline - time.monotonic(), 0.0)))
+    return bool(cancel_check())
+
+
 def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
     from core.proxy_pool import proxy_pool
     from core.worker_proxy import WorkerProxyPolicy, worker_proxy_manager
@@ -1799,73 +1812,164 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
         allocation_id = ""
         allocation_succeeded = False
         failure_reason = ""
-        code_timeout_reason = ""
         existing_account_failure = False
         try:
             logger.log(f"开始注册第 {index + 1}/{count} 个账号")
-            from core.mailbox_lifecycle import MailboxAllocationLifecycle
+            from core.mailbox_lifecycle import (
+                ALLOCATION_CANCELLED,
+                ALLOCATION_CODE_TIMEOUT,
+                ALLOCATION_FAILED,
+                MailboxAllocationLifecycle,
+            )
+            from core.mailbox_retry_settings import get_mailbox_retry_settings
 
+            retry_settings = get_mailbox_retry_settings()
+            retry_limit = retry_settings.retry_limit
+            cooldown_seconds = retry_settings.cooldown_seconds
+            provider_name = str(extra.get("mail_provider") or "").strip()
+            lifecycle = MailboxAllocationLifecycle()
             attempts = proxy_policy.replace_max_attempts if platform_proxy_mode == PROXY_MODE_PROXY_SERVICE else 1
             account = None
-            for proxy_attempt in range(1, attempts + 1):
+            max_mailbox_rounds = max(retry_limit * 50, 50)
+            mailbox_round = 0
+            mailbox_failures: dict[str, int] = {}
+            exhausted_mailboxes: set[str] = set()
+            worker_payload = {**payload, "extra": dict(payload.get("extra") or {})}
+            while account is None:
+                mailbox_round += 1
+                if mailbox_round > max_mailbox_rounds:
+                    raise RuntimeError(failure_reason or "邮箱重试次数已达上限")
                 if logger.is_cancel_requested():
                     return "__cancel_requested__"
-                if platform_proxy_mode == PROXY_MODE_PROXY_SERVICE:
-                    proxy_lease = worker_proxy_manager.acquire(
-                        scope_id=task_id,
-                        log_fn=logger.log,
-                        cancel_check=logger.is_cancel_requested,
-                        policy=proxy_policy,
-                    )
-                    platform_proxy = proxy_lease.url
-                platform = _build_platform_instance(
-                    platform_name,
-                    payload,
-                    logger,
-                    platform_proxy=platform_proxy,
-                    mailbox_proxy=mailbox_proxy,
-                    shared_mailbox=shared_mailbox,
-                    task_id=task_id,
-                    subtask_id=subtask_id,
-                )
-                logger.log(
-                    f"ChatGPT/Codex 代理: {mask_proxy_url(platform_proxy) if platform_proxy else '直连'}"
-                    f"（{platform_proxy_mode}）"
-                )
-                try:
-                    account = platform.register(email=email, password=password)
-                    allocation_id = MailboxAllocationLifecycle.allocation_id_from_account(account)
-                    break
-                except Exception as exc:
-                    allocation_id = MailboxAllocationLifecycle.allocation_id_from_platform(platform)
-                    if review_mailbox_timeout:
-                        code_timeout_reason = getattr(platform, "mailbox_code_timeout", "")
-                        if code_timeout_reason:
-                            raise
-                    retry_proxy = (
-                        platform_proxy_mode == PROXY_MODE_PROXY_SERVICE
-                        and proxy_attempt < attempts
-                        and is_retryable_network_error(exc)
-                    )
-                    if not retry_proxy:
-                        raise
-                    if proxy_lease is not None:
-                        proxy_lease.report_failure()
-                        proxy_lease.release()
-                        proxy_lease = None
-                    if allocation_id:
-                        MailboxAllocationLifecycle().release(
-                            allocation_id,
-                            outcome="failed",
-                            reason=f"代理异常换 IP 重试: {exc}",
+                platform = None
+                round_failure = ""
+                round_existing = False
+                released_allocation = ""
+                proxy_attempt = 1
+                while proxy_attempt <= attempts:
+                    if logger.is_cancel_requested():
+                        return "__cancel_requested__"
+                    if platform_proxy_mode == PROXY_MODE_PROXY_SERVICE:
+                        proxy_lease = worker_proxy_manager.acquire(
+                            scope_id=task_id,
+                            log_fn=logger.log,
+                            cancel_check=logger.is_cancel_requested,
+                            policy=proxy_policy,
                         )
-                        allocation_id = ""
-                    logger.log(
-                        f"代理网络异常，关闭当前注册实例并换 IP 重试 "
-                        f"({proxy_attempt + 1}/{attempts}): {exc}",
-                        level="warning",
+                        platform_proxy = proxy_lease.url
+                    worker_payload["extra"]["_registration_round"] = f"{mailbox_round}.{proxy_attempt}"
+                    platform = _build_platform_instance(
+                        platform_name,
+                        worker_payload,
+                        logger,
+                        platform_proxy=platform_proxy,
+                        mailbox_proxy=mailbox_proxy,
+                        shared_mailbox=shared_mailbox,
+                        task_id=task_id,
+                        subtask_id=subtask_id,
                     )
-                    platform = None
+                    logger.log(
+                        f"ChatGPT/Codex 代理: {mask_proxy_url(platform_proxy) if platform_proxy else '直连'}"
+                        f"（{platform_proxy_mode}）"
+                    )
+                    try:
+                        account = platform.register(email=email, password=password)
+                        allocation_id = MailboxAllocationLifecycle.allocation_id_from_account(account)
+                        failure_reason = ""
+                        existing_account_failure = False
+                        break
+                    except Exception as exc:
+                        round_failure = str(exc)
+                        round_existing = bool(getattr(exc, "preserve_mailbox", False))
+                        retryable_network = (
+                            platform_proxy_mode == PROXY_MODE_PROXY_SERVICE
+                            and proxy_attempt < attempts
+                            and is_retryable_network_error(exc)
+                        )
+                        platform_allocation = MailboxAllocationLifecycle.allocation_id_from_platform(platform)
+                        if platform_allocation:
+                            released_allocation = platform_allocation
+                            if round_existing:
+                                lifecycle.mark_existing_account(
+                                    platform_allocation,
+                                    reason=round_failure or "检测到已有账号但登录认证未完成",
+                                )
+                            elif review_mailbox_timeout and getattr(platform, "mailbox_code_timeout", ""):
+                                lifecycle.release(
+                                    platform_allocation,
+                                    outcome=ALLOCATION_CODE_TIMEOUT,
+                                    reason=str(getattr(platform, "mailbox_code_timeout", "")),
+                                )
+                            elif retryable_network:
+                                # 代理网络异常属于换 IP 重试，不计入邮箱失败次数。
+                                lifecycle.release(
+                                    platform_allocation,
+                                    outcome=ALLOCATION_FAILED,
+                                    reason=round_failure or "代理网络异常",
+                                    count_failure=False,
+                                    cooldown_seconds=0,
+                                )
+                            else:
+                                lifecycle.release(
+                                    platform_allocation,
+                                    outcome=ALLOCATION_FAILED,
+                                    reason=round_failure or "注册未成功",
+                                )
+                        allocation_id = ""
+                        if not retryable_network:
+                            platform = None
+                            break
+                        if proxy_lease is not None:
+                            proxy_lease.report_failure()
+                            proxy_lease.release()
+                            proxy_lease = None
+                        logger.log(
+                            f"代理网络异常，关闭当前注册实例并换 IP 重试 "
+                            f"({proxy_attempt + 1}/{attempts}): {exc}",
+                            level="warning",
+                        )
+                        proxy_attempt += 1
+                        platform = None
+                if account is not None:
+                    break
+                failure_reason = round_failure
+                existing_account_failure = round_existing
+                identity = getattr(platform, "_last_identity", None)
+                mailbox_key = (
+                    str(getattr(identity, "email", "") or "").strip().lower()
+                    if identity is not None
+                    else ""
+                ) or released_allocation
+                if proxy_lease is not None:
+                    proxy_lease.release()
+                    proxy_lease = None
+                platform = None
+                if released_allocation and not round_existing and mailbox_key:
+                    if mailbox_key in exhausted_mailboxes:
+                        raise RuntimeError(failure_reason or "邮箱重试次数已达上限")
+                    failures = mailbox_failures.get(mailbox_key, 0) + 1
+                    mailbox_failures[mailbox_key] = failures
+                    if failures >= retry_limit:
+                        exhausted_mailboxes.add(mailbox_key)
+                        logger.log(
+                            f"邮箱 {mailbox_key} 连续失败达到重试上限 {retry_limit}，后续不再使用",
+                            level="warning",
+                        )
+                    mailbox_label = str(getattr(identity, "email", "") or released_allocation)
+                    logger.log(f"邮箱 {mailbox_label} 本次失败，冷却结束或切换下一个邮箱后继续", level="warning")
+                if not released_allocation and not round_existing:
+                    delay = (
+                        lifecycle.next_retry_delay(provider_name=provider_name)
+                        if provider_name
+                        else None
+                    )
+                    if delay is None:
+                        raise RuntimeError(failure_reason or "没有可用邮箱")
+                    wait_seconds = min(max(float(delay), 0.2) + 0.05, 300.0)
+                    logger.log(f"邮箱池冷却/占用中，等待 {wait_seconds:.1f} 秒后换下一个邮箱")
+                    if _sleep_cancelable(wait_seconds, logger.is_cancel_requested):
+                        return "__cancel_requested__"
+                    continue
             if account is None:
                 raise RuntimeError("注册流程未返回账号")
             if logger.is_cancel_requested():
@@ -1970,7 +2074,7 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
             existing_account_failure = bool(getattr(exc, "preserve_mailbox", False))
             if logger.is_cancel_requested() or str(exc) == "任务已取消":
                 return "__cancel_requested__"
-            if proxy_lease is not None and not code_timeout_reason and is_retryable_network_error(exc):
+            if proxy_lease is not None and is_retryable_network_error(exc):
                 proxy_lease.report_failure()
             error = str(exc)
             logger.record_error(error)
@@ -1984,7 +2088,6 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
             if allocation_id and not allocation_succeeded:
                 from core.mailbox_lifecycle import (
                     ALLOCATION_CANCELLED,
-                    ALLOCATION_CODE_TIMEOUT,
                     ALLOCATION_FAILED,
                     MailboxAllocationLifecycle,
                 )
@@ -1996,8 +2099,6 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                         allocation_id,
                         reason=failure_reason or "检测到已有账号但登录认证未完成",
                     )
-                elif code_timeout_reason and not cancelled:
-                    lifecycle.release(allocation_id, outcome=ALLOCATION_CODE_TIMEOUT, reason=code_timeout_reason)
                 else:
                     lifecycle.release(
                         allocation_id,

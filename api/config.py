@@ -21,6 +21,17 @@ class ConfigUpdateRequest(BaseModel):
             if value and not (value.isascii() and value.isdecimal() and 0 < int(value) <= 2147483647):
                 raise ValueError("邮箱验证码等待时间须为正整数秒，或留空使用默认值")
             data[key] = str(int(value)) if value else ""
+        limits = {
+            "mailbox_retry_limit": (1, 100, "邮箱重试次数须为 1 至 100 之间的整数"),
+            "mailbox_failure_cooldown_seconds": (0, 86400, "失败冷却间隔须为 0 至 86400 秒之间的整数"),
+        }
+        for limit_key, (minimum, maximum, message) in limits.items():
+            if limit_key not in data:
+                continue
+            raw = str(data[limit_key]).strip()
+            if not (raw.isascii() and raw.isdecimal() and minimum <= int(raw) <= maximum):
+                raise ValueError(message)
+            data[limit_key] = str(int(raw))
         return data
 
 

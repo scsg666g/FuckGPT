@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import delete, func, or_, update
@@ -63,6 +63,35 @@ def _text(value: Any) -> str:
 
 def _normalize_address(value: Any) -> str:
     return _text(value).lower()
+
+
+FAILURE_METADATA_KEYS = (
+    "failure_count",
+    "cooldown_until",
+    "last_failure_at",
+    "last_failure_reason",
+)
+
+
+def _parse_iso_datetime(value: Any) -> datetime | None:
+    raw = _text(value)
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _cooldown_remaining_seconds(metadata: dict[str, Any] | None, now: datetime | None = None) -> float:
+    until = _parse_iso_datetime((metadata or {}).get("cooldown_until"))
+    if until is None:
+        return 0.0
+    current = now or _utcnow()
+    return max((until - current).total_seconds(), 0.0)
 
 
 class MailboxUnavailableError(RuntimeError):
@@ -130,15 +159,68 @@ class MailboxAllocationLifecycle:
                 .where(MailboxResourceModel.provider_name == provider_name)
                 .where(MailboxResourceModel.resource_identifier == resource_identifier)
             ).first()
-            return resource is None or resource.status == RESOURCE_AVAILABLE
+            if resource is None:
+                return True
+            if resource.status != RESOURCE_AVAILABLE:
+                return False
+            return _cooldown_remaining_seconds(resource.get_metadata()) <= 0.0
 
     def unavailable_identifiers(self, *, provider_name: str) -> set[str]:
+        now = _utcnow()
         with Session(db.engine) as session:
-            return set(session.exec(
-                select(MailboxResourceModel.resource_identifier)
+            resources = session.exec(
+                select(MailboxResourceModel)
                 .where(MailboxResourceModel.provider_name == _text(provider_name))
-                .where(MailboxResourceModel.status != RESOURCE_AVAILABLE)
-            ).all())
+            ).all()
+            return {
+                resource.resource_identifier
+                for resource in resources
+                if resource.status != RESOURCE_AVAILABLE
+                or _cooldown_remaining_seconds(resource.get_metadata(), now) > 0.0
+            }
+
+    def next_cooldown_remaining(self, *, provider_name: str) -> float | None:
+        """Shortest remaining cooldown seconds among currently cooling resources."""
+        now = _utcnow()
+        with Session(db.engine) as session:
+            resources = session.exec(
+                select(MailboxResourceModel)
+                .where(MailboxResourceModel.provider_name == _text(provider_name))
+                .where(MailboxResourceModel.status == RESOURCE_AVAILABLE)
+            ).all()
+        remaining = [
+            value
+            for value in (
+                _cooldown_remaining_seconds(resource.get_metadata(), now)
+                for resource in resources
+            )
+            if value > 0.0
+        ]
+        return min(remaining) if remaining else None
+
+    def next_retry_delay(self, *, provider_name: str) -> float | None:
+        """Seconds to wait before a mailbox can be retried, or None when exhausted.
+
+        Cooling mailboxes report their remaining cooldown; mailboxes currently
+        claimed by another worker contribute a short poll delay.  Pending-review
+        and bound/archived resources never become available again on their own.
+        """
+        now = _utcnow()
+        with Session(db.engine) as session:
+            resources = session.exec(
+                select(MailboxResourceModel)
+                .where(MailboxResourceModel.provider_name == _text(provider_name))
+            ).all()
+        delays: list[float] = []
+        for resource in resources:
+            if resource.status == RESOURCE_ALLOCATED:
+                delays.append(1.0)
+            elif resource.status == RESOURCE_AVAILABLE:
+                remaining = _cooldown_remaining_seconds(resource.get_metadata(), now)
+                delays.append(remaining if remaining > 0.0 else 0.0)
+        if not delays:
+            return None
+        return min(delays)
 
     def allocate(
         self,
@@ -205,12 +287,19 @@ class MailboxAllocationLifecycle:
                     raise MailboxUnavailableError(
                         f"邮箱 {resource.address} 当前状态为 {resource.status}，不能再次分配"
                     )
+                elif _cooldown_remaining_seconds(resource.get_metadata(), now) > 0.0:
+                    raise MailboxUnavailableError(
+                        f"邮箱 {resource.address} 处于失败冷却中，稍后再试"
+                    )
                 resource.address = material["address"]
                 resource.parent_address = material["parent_address"]
                 resource.provider_account_id = int(provider_account.id or 0)
                 resource.status = RESOURCE_ALLOCATED
                 resource.set_provider_resource(material["provider_resource"])
-                resource.set_metadata(material["metadata"])
+                metadata = resource.get_metadata()
+                metadata.update(material["metadata"])
+                metadata.pop("cooldown_until", None)
+                resource.set_metadata(metadata)
                 resource.updated_at = now
                 session.add(resource)
                 session.flush()
@@ -308,13 +397,37 @@ class MailboxAllocationLifecycle:
         allocation.updated_at = now
         resource.status = RESOURCE_BOUND
         resource.updated_at = now
+        metadata = resource.get_metadata()
+        if metadata:
+            for key in FAILURE_METADATA_KEYS:
+                metadata.pop(key, None)
+            resource.set_metadata(metadata)
         session.add(allocation)
         session.add(resource)
         session.flush()
 
-    def release(self, allocation_id: str, *, outcome: str, reason: str = "") -> bool:
+    def release(
+        self,
+        allocation_id: str,
+        *,
+        outcome: str,
+        reason: str = "",
+        retry_limit: int | None = None,
+        cooldown_seconds: int | None = None,
+        count_failure: bool = True,
+    ) -> bool:
         if outcome not in {ALLOCATION_FAILED, ALLOCATION_CODE_TIMEOUT, ALLOCATION_CANCELLED, ALLOCATION_INTERRUPTED}:
             raise ValueError(f"无效的邮箱释放结果: {outcome}")
+        if retry_limit is None or cooldown_seconds is None:
+            from core.mailbox_retry_settings import get_mailbox_retry_settings
+
+            settings = get_mailbox_retry_settings()
+            if retry_limit is None:
+                retry_limit = settings.retry_limit
+            if cooldown_seconds is None:
+                cooldown_seconds = settings.cooldown_seconds
+        retry_limit = max(int(retry_limit), 1)
+        cooldown_seconds = max(int(cooldown_seconds), 0)
         now = _utcnow()
         with Session(db.engine) as session:
             allocation = session.get(MailboxAllocationModel, _text(allocation_id))
@@ -329,12 +442,27 @@ class MailboxAllocationLifecycle:
             allocation.updated_at = now
             session.add(allocation)
             if resource and resource.status == RESOURCE_ALLOCATED:
-                if resource.get_metadata().get("existing_account"):
+                metadata = resource.get_metadata()
+                if metadata.get("existing_account"):
                     resource.status = RESOURCE_ARCHIVED
-                elif outcome == ALLOCATION_CODE_TIMEOUT:
-                    resource.status = RESOURCE_PENDING_REVIEW
+                    metadata.pop("cooldown_until", None)
+                elif outcome in {ALLOCATION_FAILED, ALLOCATION_CODE_TIMEOUT} and count_failure:
+                    failures = int(metadata.get("failure_count") or 0) + 1
+                    metadata["failure_count"] = failures
+                    metadata["last_failure_at"] = now.isoformat().replace("+00:00", "Z")
+                    metadata["last_failure_reason"] = _text(reason)
+                    metadata.pop("cooldown_until", None)
+                    if failures >= retry_limit:
+                        resource.status = RESOURCE_PENDING_REVIEW
+                    else:
+                        resource.status = RESOURCE_AVAILABLE
+                        if cooldown_seconds > 0:
+                            metadata["cooldown_until"] = (
+                                now + timedelta(seconds=cooldown_seconds)
+                            ).isoformat().replace("+00:00", "Z")
                 else:
                     resource.status = RESOURCE_AVAILABLE
+                resource.set_metadata(metadata)
                 resource.updated_at = now
                 session.add(resource)
             session.commit()
@@ -813,26 +941,29 @@ class MailboxAllocationLifecycle:
             return True
 
     def restore_reviewed(self, resource_id: int, allocation_id: str) -> bool:
-        """Restore only the timed-out allocation the operator actually reviewed."""
-        latest_allocation = (
-            select(MailboxAllocationModel.id)
-            .where(MailboxAllocationModel.resource_id == resource_id)
-            .order_by(MailboxAllocationModel.started_at.desc(), MailboxAllocationModel.id.desc())
-            .limit(1)
-            .scalar_subquery()
-        )
+        """Restore only the pending-review allocation the operator actually reviewed."""
+        wanted = _text(allocation_id)
         with Session(db.engine) as session:
-            result = session.execute(
-                update(MailboxResourceModel)
-                .where(
-                    MailboxResourceModel.id == resource_id,
-                    MailboxResourceModel.status == RESOURCE_PENDING_REVIEW,
-                    latest_allocation == allocation_id,
-                )
-                .values(status=RESOURCE_AVAILABLE, updated_at=_utcnow())
-            )
+            resource = session.get(MailboxResourceModel, int(resource_id))
+            if resource is None or resource.status != RESOURCE_PENDING_REVIEW:
+                return False
+            latest = session.exec(
+                select(MailboxAllocationModel.id)
+                .where(MailboxAllocationModel.resource_id == int(resource_id))
+                .order_by(MailboxAllocationModel.started_at.desc(), MailboxAllocationModel.id.desc())
+                .limit(1)
+            ).first()
+            if not wanted or latest != wanted:
+                return False
+            metadata = resource.get_metadata()
+            for key in FAILURE_METADATA_KEYS:
+                metadata.pop(key, None)
+            resource.set_metadata(metadata)
+            resource.status = RESOURCE_AVAILABLE
+            resource.updated_at = _utcnow()
+            session.add(resource)
             session.commit()
-            return result.rowcount == 1
+            return True
 
     def release_resource(self, resource_id: int, *, reason: str = "用户释放") -> bool:
         with Session(db.engine) as session:

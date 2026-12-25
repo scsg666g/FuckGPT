@@ -324,6 +324,121 @@ function SettingRow({
   );
 }
 
+function MailboxConfigTab() {
+  const { t } = useI18n();
+  const [form, setForm] = useState<Record<string, string>>({});
+  const [configOptions, setConfigOptions] = useState<ConfigOptionsResponse | null>(null);
+  const [loadError, setLoadError] = useState(false);
+  const [saveError, setSaveError] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+
+  const retryLimit = form.mailbox_retry_limit ?? "";
+  const cooldown = form.mailbox_failure_cooldown_seconds ?? "";
+  const validRetryLimit = /^\d+$/.test(retryLimit) && Number(retryLimit) >= 1 && Number(retryLimit) <= 100;
+  const validCooldown = /^\d+$/.test(cooldown) && Number(cooldown) >= 0 && Number(cooldown) <= 86400;
+
+  useEffect(() => {
+    Promise.all([getConfig(), getConfigOptions()]).then(([cfg, opts]) => {
+      setForm(cfg);
+      setConfigOptions(opts);
+    }).catch(() => setLoadError(true));
+  }, []);
+
+  const save = async () => {
+    setSaving(true);
+    setSaveError(false);
+    try {
+      await apiFetch("/config", {
+        method: "PUT",
+        body: JSON.stringify({ data: form }),
+      });
+      invalidateConfigCache();
+      setSaved(true);
+      setTimeout(() => setSaved(false), 2000);
+    } catch {
+      setSaveError(true);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-3 bg-[var(--bg-base)] py-2">
+        <h1 className="font-semibold">{t("settings.title.mailboxConfig")}</h1>
+        <Button
+          onClick={save}
+          disabled={!configOptions || saving || !validRetryLimit || !validCooldown}
+        >
+          <Save className="mr-2 h-4 w-4" />
+          {saved
+            ? `${t("common.saved")} ✓`
+            : saving
+              ? t("common.saving")
+              : t("common.saveSettings")}
+        </Button>
+      </div>
+      {saveError && <p role="alert" className="text-sm text-red-500">{t("settings.saveError")}</p>}
+      {loadError && <p role="alert" className="text-sm text-red-500">{t("settings.loadError")}</p>}
+      {!loadError && !configOptions && <p role="status">{t("common.loading")}</p>}
+      {configOptions && <>
+        <SettingGroup
+          icon={ShieldCheck}
+          title={t("settings.mailboxRetry.title")}
+          desc={t("settings.mailboxRetry.desc")}
+        >
+          <div className="divide-y divide-[var(--border-soft)] border-t border-[var(--border-soft)]">
+            <SettingRow label={t("settings.mailboxRetry.retryLimit")}>
+              <input
+                className="control-surface w-full"
+                inputMode="numeric"
+                aria-label={t("settings.mailboxRetry.retryLimit")}
+                aria-invalid={!validRetryLimit}
+                aria-describedby={validRetryLimit ? undefined : "mailbox-retry-limit-error"}
+                placeholder="3"
+                value={retryLimit}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  setForm((previous) => ({ ...previous, mailbox_retry_limit: value }));
+                }}
+              />
+              {!validRetryLimit && (
+                <p id="mailbox-retry-limit-error" role="alert" className="mt-1 text-xs text-red-500">
+                  {t("settings.mailboxRetry.retryLimitInvalid")}
+                </p>
+              )}
+            </SettingRow>
+            <SettingRow label={t("settings.mailboxRetry.cooldown")}>
+              <input
+                className="control-surface w-full"
+                inputMode="numeric"
+                aria-label={t("settings.mailboxRetry.cooldown")}
+                aria-invalid={!validCooldown}
+                aria-describedby={validCooldown ? undefined : "mailbox-cooldown-error"}
+                placeholder="10"
+                value={cooldown}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  setForm((previous) => ({ ...previous, mailbox_failure_cooldown_seconds: value }));
+                }}
+              />
+              {!validCooldown && (
+                <p id="mailbox-cooldown-error" role="alert" className="mt-1 text-xs text-red-500">
+                  {t("settings.mailboxRetry.cooldownInvalid")}
+                </p>
+              )}
+            </SettingRow>
+          </div>
+          <p className="pt-3 text-xs leading-5 text-[var(--text-muted)]">
+            {t("settings.mailboxRetry.hint")}
+          </p>
+        </SettingGroup>
+      </>}
+    </div>
+  );
+}
+
 export default function SettingsPage({
   theme,
   setTheme,
@@ -334,7 +449,7 @@ export default function SettingsPage({
   const { t } = useI18n();
   const [searchParams] = useSearchParams();
   const requestedTab = searchParams.get("tab") || "general";
-  const tab = ["general", "mailbox", "sms", "proxy", "push"].includes(requestedTab)
+  const tab = ["general", "mailbox", "mailbox-config", "sms", "proxy", "push"].includes(requestedTab)
     ? requestedTab
     : "general";
 
@@ -354,6 +469,7 @@ export default function SettingsPage({
       {isConfigTab && <h1 className="mb-5 font-semibold">{titles[tab]}</h1>}
 
       {tab === "general" && <GeneralTab theme={theme} setTheme={setTheme} />}
+      {tab === "mailbox-config" && <MailboxConfigTab />}
       {isConfigTab && <Settings key={tab} providerType={tab as "mailbox" | "sms" | "proxy" | "push"} />}
     </div>
   );

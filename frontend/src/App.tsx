@@ -53,6 +53,7 @@ type NavItem = {
 const SETTINGS_NAV_ITEMS: { labelKey: TranslationKey; hash: string }[] = [
   { labelKey: "nav.settings.general", hash: "general" },
   { labelKey: "nav.settings.mailbox", hash: "mailbox" },
+  { labelKey: "nav.settings.mailboxConfig", hash: "mailbox-config" },
   { labelKey: "nav.settings.sms", hash: "sms" },
   { labelKey: "nav.settings.proxy", hash: "proxy" },
   { labelKey: "nav.settings.push", hash: "push" },

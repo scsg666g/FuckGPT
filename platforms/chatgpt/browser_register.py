@@ -1690,6 +1690,24 @@ def _chatgpt_session_result_from_data(data: dict, page, cookies_dict: dict, log)
     except Exception as exc:
         log(f"ChatGPT session cookies 读取失败，使用已捕获 cookies: {exc}")
     session_token = str(latest_cookies.get("__Secure-next-auth.session-token") or "").strip()
+    if not session_token:
+        # NextAuth splits large session cookies into ``<name>.0``, ``.1`` ...
+        # chunks.  Reading only the unsuffixed name leaves session_token empty
+        # after a fresh login, which later breaks desktop switch / OAuth reuse.
+        chunks = []
+        index = 0
+        while True:
+            value = str(latest_cookies.get(f"__Secure-next-auth.session-token.{index}") or "").strip()
+            if not value:
+                break
+            chunks.append(value)
+            index += 1
+        if chunks:
+            session_token = "".join(chunks)
+    if not session_token:
+        session_json_token = str(data.get("sessionToken") or "").strip()
+        if session_json_token:
+            session_token = session_json_token
     account_id = _extract_chatgpt_account_id(access_token)
     result = {
         "access_token": access_token,
@@ -1917,9 +1935,15 @@ def _infer_page_type(data: dict | None, current_url: str = "") -> str:
         return "organization_selection"
     if "add-phone" in url:
         return "add_phone"
+    if "auth.openai.com/oauth/authorize" in url:
+        return "authorize"
     if "/api/oauth/oauth2/auth" in url:
         return "external_url"
-    if "chatgpt.com" in url:
+    try:
+        parsed_host = str(urlparse(current_url or "").hostname or "").lower()
+    except Exception:
+        parsed_host = ""
+    if parsed_host == "chatgpt.com" or parsed_host.endswith(".chatgpt.com") or parsed_host == "chat.openai.com":
         return "chatgpt_home"
     return ""
 
@@ -2132,9 +2156,22 @@ def _build_browser_sentinel_token(page, device_id: str, flow: str, user_agent: s
 
 def _is_registration_complete(state: dict) -> bool:
     page_type = str(state.get("page_type") or "")
-    url = str(state.get("current_url") or state.get("continue_url") or "").lower()
-    return page_type in {"callback", "oauth_callback", "chatgpt_home"} or (
-        "chatgpt.com" in url and "redirect_uri" not in url and "about-you" not in url
+    raw_url = str(state.get("current_url") or state.get("continue_url") or "")
+    url = raw_url.lower()
+    try:
+        host = str(urlparse(raw_url).hostname or "").lower()
+    except Exception:
+        host = ""
+    is_chatgpt_host = host == "chatgpt.com" or host.endswith(".chatgpt.com") or host == "chat.openai.com"
+    if page_type in {"callback", "oauth_callback"}:
+        return True
+    if page_type == "chatgpt_home" and not raw_url:
+        return True
+    return (
+        is_chatgpt_host
+        and "redirect_uri" not in url
+        and "about-you" not in url
+        and (page_type == "chatgpt_home" or "chatgpt.com" in url)
     )
 
 
@@ -2288,6 +2325,18 @@ def _browser_authorize(page, auth_url: str, log) -> str:
         return ""
     try:
         _goto_with_retry(page, auth_url, wait_until="domcontentloaded", timeout=30000, log=log)
+        # The authorize endpoint redirects through Cloudflare's challenge page
+        # and then to the auth flow (email verification / password / ...).
+        # ``goto`` returns on `domcontentloaded` while still on the authorize
+        # URL, so wait until the URL actually leaves it before classifying the
+        # page, otherwise auth.openai.com/oauth/authorize?...redirect_uri=
+        # chatgpt.com... is mistaken for chatgpt_home and the login is skipped.
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            current = str(page.url or "")
+            if current and "/oauth/authorize" not in current:
+                break
+            time.sleep(0.5)
         final_url = page.url
         log(f"Authorize -> {final_url[:120]}")
         return final_url

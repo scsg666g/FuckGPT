@@ -73,7 +73,13 @@ def test_failed_allocation_keeps_history_and_returns_resource_immediately():
         subtask_id="worker_1",
     )
 
-    assert lifecycle.release(allocation.id, outcome=ALLOCATION_FAILED, reason="registration failed") is True
+    assert lifecycle.release(
+        allocation.id,
+        outcome=ALLOCATION_FAILED,
+        reason="registration failed",
+        retry_limit=3,
+        cooldown_seconds=0,
+    ) is True
     assert _resource().status == RESOURCE_AVAILABLE
     assert lifecycle.is_available(provider_name="api_mailbox", resource_identifier="mailbox-key") is True
 
@@ -91,34 +97,83 @@ def test_failed_allocation_keeps_history_and_returns_resource_immediately():
     assert second.resource_id == allocation.resource_id
 
 
-def test_timed_out_mailbox_requires_review_of_latest_allocation(client):
+def test_failed_mailbox_is_cooled_down_then_enters_review(client):
     lifecycle = MailboxAllocationLifecycle()
     mailbox = _mailbox("timeout@example.com")
     first = lifecycle.allocate(mailbox_account=mailbox, provider="api_mailbox", platform="chatgpt", attempt_id="first")
-    assert lifecycle.release(first.id, outcome=ALLOCATION_CODE_TIMEOUT, reason="验证码超时")
+    assert lifecycle.release(
+        first.id,
+        outcome=ALLOCATION_CODE_TIMEOUT,
+        reason="验证码超时",
+        retry_limit=2,
+        cooldown_seconds=10,
+    )
     detail, = lifecycle.list_resources(resource_id=first.resource_id)
-    assert detail["status"] == RESOURCE_PENDING_REVIEW
+    assert detail["status"] == RESOURCE_AVAILABLE
+    assert detail["metadata"]["failure_count"] == 1
+    assert detail["metadata"]["cooldown_until"]
     assert detail["allocation_reason"] == "验证码超时"
     assert not lifecycle.is_available(provider_name="api_mailbox", resource_identifier="mailbox-key")
-    summary = client.get("/api/mailboxes/resources", params={"summary": True})
-    item = next(row for row in summary.json()["items"] if row["id"] == detail["id"])
-    restore_path = f"/api/mailboxes/addresses/{item['id']}/restore"
-    assert client.post(restore_path, params={"allocation_id": item["allocation_id"]}).status_code == 200
+    assert lifecycle.next_cooldown_remaining(provider_name="api_mailbox") > 0
+
+    # Cooled-down mailbox cannot be allocated until cooldown elapses.
+    with pytest.raises(MailboxUnavailableError, match="冷却"):
+        lifecycle.allocate(mailbox_account=mailbox, provider="api_mailbox", platform="chatgpt", attempt_id="second")
+
+    # Forcing past cooldown makes the same mailbox retryable again.
+    resource = _resource()
+    metadata = resource.get_metadata()
+    metadata["cooldown_until"] = "2000-01-01T00:00:00Z"
+    resource.set_metadata(metadata)
+    with Session(db.engine) as session:
+        session.add(resource)
+        session.commit()
+    assert lifecycle.is_available(provider_name="api_mailbox", resource_identifier="mailbox-key")
+
     second = lifecycle.allocate(mailbox_account=mailbox, provider="api_mailbox", platform="chatgpt", attempt_id="second")
-    assert lifecycle.release(second.id, outcome=ALLOCATION_CODE_TIMEOUT)
+    assert lifecycle.release(
+        second.id,
+        outcome=ALLOCATION_CODE_TIMEOUT,
+        retry_limit=2,
+        cooldown_seconds=10,
+    )
+    detail, = lifecycle.list_resources(resource_id=first.resource_id)
+    assert detail["status"] == RESOURCE_PENDING_REVIEW
+    assert detail["metadata"]["failure_count"] == 2
+
+    restore_path = f"/api/mailboxes/addresses/{detail['id']}/restore"
+    assert client.post(restore_path, params={"allocation_id": detail["allocation_id"]}).status_code == 200
     assert client.post(restore_path, params={"allocation_id": first.id}).status_code == 409
-    assert lifecycle.restore_reviewed(second.resource_id, second.id)
-    assert _resource().status == RESOURCE_AVAILABLE
+    restored = _resource()
+    assert restored.status == RESOURCE_AVAILABLE
+    assert "failure_count" not in restored.get_metadata()
+    third = lifecycle.allocate(mailbox_account=mailbox, provider="api_mailbox", platform="chatgpt", attempt_id="third")
+    assert lifecycle.release(third.id, outcome=ALLOCATION_CODE_TIMEOUT, retry_limit=2, cooldown_seconds=10)
+    assert not lifecycle.restore_reviewed(third.resource_id, first.id)
 
 
 def test_resource_list_uses_one_query_and_keeps_latest_allocation():
     lifecycle = MailboxAllocationLifecycle()
     mailbox = _mailbox("available@example.com")
     for attempt in range(3):
+        if attempt:
+            resource = _resource()
+            metadata = resource.get_metadata()
+            metadata["cooldown_until"] = "2000-01-01T00:00:00Z"
+            resource.set_metadata(metadata)
+            with Session(db.engine) as session:
+                session.add(resource)
+                session.commit()
         allocation = lifecycle.allocate(
             mailbox_account=mailbox, provider="api_mailbox", platform="chatgpt", attempt_id=f"attempt-{attempt}",
         )
-        lifecycle.release(allocation.id, outcome=ALLOCATION_FAILED, reason=f"failure {attempt}")
+        lifecycle.release(
+            allocation.id,
+            outcome=ALLOCATION_FAILED,
+            reason=f"failure {attempt}",
+            retry_limit=10,
+            cooldown_seconds=10,
+        )
     lifecycle.allocate(
         mailbox_account=_mailbox("allocated@example.com", identifier="other"),
         provider="api_mailbox", platform="chatgpt", attempt_id="other-attempt",

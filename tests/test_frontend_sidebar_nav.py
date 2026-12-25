@@ -49,9 +49,10 @@ def test_sidebar_keeps_general_mailbox_sms_proxy_and_push_settings_submenu_items
     end = source.index("];", start)
     block = source[start:end]
 
-    assert block.count('hash: "') == 5
+    assert block.count('hash: "') == 6
     assert 'labelKey: "nav.settings.general", hash: "general"' in block
     assert 'labelKey: "nav.settings.mailbox", hash: "mailbox"' in block
+    assert 'labelKey: "nav.settings.mailboxConfig", hash: "mailbox-config"' in block
     assert 'labelKey: "nav.settings.sms", hash: "sms"' in block
     assert 'labelKey: "nav.settings.proxy", hash: "proxy"' in block
     assert 'labelKey: "nav.settings.push", hash: "push"' in block

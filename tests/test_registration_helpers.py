@@ -24,6 +24,31 @@ def test_mail_code_wait_setting_round_trip_and_mode_defaults(client):
         assert client.put("/api/config", json={"data": {key: invalid}}).status_code == 422
 
 
+def test_mailbox_retry_settings_round_trip(client):
+    from core.mailbox_retry_settings import get_mailbox_retry_settings
+
+    assert client.get("/api/config").json()["mailbox_retry_limit"] == "3"
+    assert client.get("/api/config").json()["mailbox_failure_cooldown_seconds"] == "10"
+    response = client.put(
+        "/api/config",
+        json={"data": {"mailbox_retry_limit": "5", "mailbox_failure_cooldown_seconds": "25"}},
+    )
+    assert response.status_code == 200
+    settings = get_mailbox_retry_settings()
+    assert settings.retry_limit == 5
+    assert settings.cooldown_seconds == 25
+
+    for payload in (
+        {"mailbox_retry_limit": "0"},
+        {"mailbox_retry_limit": "101"},
+        {"mailbox_retry_limit": "1.5"},
+        {"mailbox_failure_cooldown_seconds": "-1"},
+        {"mailbox_failure_cooldown_seconds": "86401"},
+        {"mailbox_failure_cooldown_seconds": "1.5"},
+    ):
+        assert client.put("/api/config", json={"data": payload}).status_code == 422
+
+
 def test_otp_callback_refreshes_mail_baseline_before_resend():
     class Mailbox:
         def __init__(self):

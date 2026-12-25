@@ -75,7 +75,19 @@ def extract_session_token(session_token: str = "", cookies: str = "") -> str:
     token = (session_token or "").strip()
     if token:
         return token
-    return _parse_cookie_header(cookies).get("__Secure-next-auth.session-token", "")
+    cookie_map = _parse_cookie_header(cookies)
+    direct = cookie_map.get("__Secure-next-auth.session-token", "")
+    if direct:
+        return direct
+    chunks = []
+    index = 0
+    while True:
+        value = cookie_map.get(f"__Secure-next-auth.session-token.{index}", "")
+        if not value:
+            break
+        chunks.append(value)
+        index += 1
+    return "".join(chunks)
 
 
 def _get_codex_support_dir() -> str:
