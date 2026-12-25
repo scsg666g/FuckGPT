@@ -43,7 +43,7 @@ def _mixed_page(store, status, provider, search, pool_keys, offset, limit):
         elif status == "all":
             if row["status"] == "archived":
                 continue
-        elif _status(row["status"]) != status:
+        elif status != "any" and _status(row["status"]) != status:
             continue
         if search and not any(search in str(row.get(k) or "").lower() for k in (
             "address", "parent_email", "login_account", "provider", "chatgpt_account_email", "chatgpt_account_id"
@@ -90,7 +90,7 @@ def mailbox_page(store: MailboxStore, *, status: str, provider: str, search: str
             )
             outside = [i for i, address in available if pool_keys is not None and address.strip().lower() not in pool_keys]
             ids = ids.where(Resource.id.in_(outside))
-        else:
+        elif status != "any":
             ids = ids.where(Resource.status == status)
         if search:
             ids = ids.outerjoin(Link, Link.resource_id == Resource.id).where(or_(*(
@@ -100,7 +100,7 @@ def mailbox_page(store: MailboxStore, *, status: str, provider: str, search: str
             )))
         total = session.exec(select(func.count()).select_from(ids.subquery())).one()
         order = [Resource.updated_at.desc(), Resource.id.desc()]
-        if status == "all":
+        if status in {"all", "any"}:
             order.insert(0, (Resource.status == "available").desc())
         ids = ids.order_by(*order)
         if limit:

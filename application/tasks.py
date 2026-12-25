@@ -12,7 +12,7 @@ from typing import Any, Callable, Optional
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import defer
-from sqlmodel import Session, select
+from sqlmodel import Session, delete, select
 
 from application.account_recovery import (
     AccountReloginResult,
@@ -605,6 +605,62 @@ def get_task(task_id: str) -> Optional[dict[str, Any]]:
         return serialize_task(task) if task else None
 
 
+def _task_filters(status: str, platform: str, task_type: str) -> list:
+    conditions = []
+    for column, value in ((TaskModel.status, status), (TaskModel.platform, platform), (TaskModel.type, task_type)):
+        normalized = str(value or "").strip()
+        if normalized:
+            conditions.append(column == normalized)
+    return conditions
+
+
+def deletable_task_ids(status: str, platform: str, task_type: str) -> list[str]:
+    with Session(engine) as session:
+        return list(session.exec(
+            select(TaskModel.id).where(
+                TaskModel.status.in_(TERMINAL_TASK_STATUSES), *_task_filters(status, platform, task_type)
+            )
+        ))
+
+
+def delete_task_records(ids: list[str]) -> dict:
+    # Delete only the confirmed snapshot. A task finishing later must survive a previous select-all.
+    requested = list(dict.fromkeys(ids))
+    finished = []
+    protected = []
+    with Session(engine) as session, session.begin():
+        if session.get_bind().dialect.name == "sqlite":
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        for offset in range(0, len(requested), 400):
+            batch = requested[offset:offset + 400]
+            rows = session.exec(
+                select(TaskModel.id, TaskModel.status).where(TaskModel.id.in_(batch)).with_for_update()
+            ).all()
+            finished.extend(key for key, state in rows if state in TERMINAL_TASK_STATUSES)
+            protected.extend(key for key, state in rows if state not in TERMINAL_TASK_STATUSES)
+
+        # SQLite can clear the table and indexes together. Only use that path if the
+        # locked snapshot proves that every event belongs to a confirmed, finished task.
+        clear_events = False
+        if (len(finished) >= 400 and session.get_bind().dialect.name == "sqlite"
+                and len(finished) == session.exec(select(func.count()).select_from(TaskModel)).one()):
+            unmatched = session.exec(
+                select(TaskEventModel.id)
+                .where(~select(TaskModel.id).where(TaskModel.id == TaskEventModel.task_id).exists())
+                .limit(1)
+            ).first()
+            if unmatched is None:
+                session.exec(delete(TaskEventModel))
+                clear_events = True
+        for offset in range(0, len(finished), 400):
+            batch = finished[offset:offset + 400]
+            if not clear_events:
+                session.exec(delete(TaskEventModel).where(TaskEventModel.task_id.in_(batch)))
+            session.exec(delete(TaskModel).where(TaskModel.id.in_(batch)))
+    return {"deleted": len(finished), "protected_ids": protected,
+            "missing": len(requested) - len(finished) - len(protected)}
+
+
 def list_tasks(
     *,
     limit: int = 50,
@@ -615,24 +671,11 @@ def list_tasks(
 ) -> dict[str, Any]:
     limit = min(max(int(limit or 50), 1), 100)
     offset = max(int(offset or 0), 0)
-    status = str(status or "").strip()
-    platform = str(platform or "").strip()
-    task_type = str(task_type or "").strip()
-
-    conditions = []
-    if status:
-        conditions.append(TaskModel.status == status)
-    if platform:
-        conditions.append(TaskModel.platform == platform)
-    if task_type:
-        conditions.append(TaskModel.type == task_type)
+    conditions = _task_filters(status, platform, task_type)
 
     with Session(engine) as session:
-        q = select(TaskModel).options(defer(TaskModel.payload_json))
-        count_q = select(func.count()).select_from(TaskModel)
-        for condition in conditions:
-            q = q.where(condition)
-            count_q = count_q.where(condition)
+        q = select(TaskModel).options(defer(TaskModel.payload_json)).where(*conditions)
+        count_q = select(func.count()).select_from(TaskModel).where(*conditions)
         items = session.exec(
             q.order_by(TaskModel.created_at.desc(), TaskModel.id.desc())
             .offset(offset)
@@ -723,9 +766,15 @@ def append_task_event(task_id: str, message: str, *, event_type: str = "log", le
             detail_json=_dump_json(detail or {}),
         )
         session.add(event)
+        session.flush()
+        # A final log can arrive just after a completed task was deleted. Check
+        # while holding the SQLite write transaction so it cannot leave an orphan.
+        if session.exec(select(TaskModel.id).where(TaskModel.id == task_id)).first() is None:
+            session.rollback()
+            return {}
+        result = serialize_event(event)
         session.commit()
-        session.refresh(event)
-    return serialize_event(event)
+        return result
 
 
 def mark_incomplete_tasks_interrupted() -> None:

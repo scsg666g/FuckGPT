@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Eye, ListChecks, RefreshCw, Square, X } from "lucide-react";
+import { Eye, ListChecks, RefreshCw, Square, Trash2, X } from "lucide-react";
 
 import { TaskLogPanel } from "@/components/tasks/TaskLogPanel";
 import { Badge } from "@/components/ui/badge";
@@ -10,6 +10,7 @@ import type { TranslationKey } from "@/lib/i18n";
 import {
   getTaskStatusText,
   isCancellableTaskStatus,
+  isTerminalTaskStatus,
   TASK_STATUS_VARIANTS,
 } from "@/lib/tasks";
 import { apiFetch, cn } from "@/lib/utils";
@@ -111,6 +112,52 @@ export default function TaskHistory() {
   const [selectedTaskId, setSelectedTaskId] = useState("");
   const [error, setError] = useState("");
   const latestLoad = useRef<AbortController | null>(null);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [selecting, setSelecting] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [notice, setNotice] = useState("");
+  const selectionRequest = useRef<AbortController | null>(null);
+  const filters = new URLSearchParams({ status, platform, type }).toString();
+  const busy = loading || selecting || deleting || Boolean(terminatingId);
+  const pageIds = items.filter(task => isTerminalTaskStatus(task.status)).map(task => task.id);
+  const checked = pageIds.filter(id => selected.has(id)).length;
+  const pageSelected = checked > 0 && checked === pageIds.length;
+
+  useEffect(() => {
+    setSelected(new Set());
+    setNotice("");
+    setSelecting(false);
+    return () => selectionRequest.current?.abort();
+  }, [filters]);
+
+  const toggleIds = (ids: string[], remove: boolean) => {
+    setSelected(current => {
+      const next = new Set(current);
+      for (const id of ids) {
+        if (remove) next.delete(id);
+        else next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const selectAll = async () => {
+    const request = new AbortController();
+    selectionRequest.current = request;
+    setSelecting(true);
+    setNotice("");
+    setError("");
+    try {
+      const { ids } = await apiFetch(`/tasks/deletable-ids?${filters}`, { signal: request.signal });
+      if (request.signal.aborted) return;
+      setSelected(new Set<string>(ids));
+      if (!ids.length) setNotice(t("taskHistory.finishedOnly"));
+    } catch {
+      if (!request.signal.aborted) setError(t("taskHistory.selectFailed"));
+    } finally {
+      if (!request.signal.aborted) setSelecting(false);
+    }
+  };
 
   const load = useCallback(async (manual = false) => {
     latestLoad.current?.abort();
@@ -120,17 +167,15 @@ export default function TaskHistory() {
     setRefreshed(false);
     setError("");
     try {
-      const params = new URLSearchParams({
-        limit: String(PAGE_SIZE),
-        offset: String(offset),
-      });
-      if (status) params.set("status", status);
-      if (platform) params.set("platform", platform);
-      if (type) params.set("type", type);
-      const data = await apiFetch(`/tasks?${params.toString()}`, {
+      const data = await apiFetch(`/tasks?limit=${PAGE_SIZE}&offset=${offset}&${filters}`, {
         signal: request.signal, cache: manual ? "no-store" : "default",
       });
       if (request.signal.aborted) return;
+      const lastOffset = Math.max(0, Math.ceil(data.total / PAGE_SIZE) - 1) * PAGE_SIZE;
+      if (offset > lastOffset) {
+        setOffset(lastOffset);
+        return;
+      }
       setItems(data.items || []);
       setTotal(Number(data.total || 0));
       setRunning(Number(data.running || 0));
@@ -142,7 +187,7 @@ export default function TaskHistory() {
     } finally {
       if (!request.signal.aborted) setLoading(false);
     }
-  }, [offset, platform, status, t, type]);
+  }, [offset, filters, t]);
 
   useEffect(() => {
     load();
@@ -157,6 +202,29 @@ export default function TaskHistory() {
 
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const currentPage = Math.floor(offset / PAGE_SIZE) + 1;
+
+  const deleteRecords = async (ids: string[]) => {
+    if (!ids.length || busy) return;
+    const target = ids.length === 1 ? ids[0] + "\n" : "";
+    if (!confirm(target + t("taskHistory.confirmDelete", { count: ids.length }))) return;
+    setDeleting(true);
+    setNotice("");
+    setError("");
+    try {
+      const result = await apiFetch("/tasks/batch-delete", {
+        method: "POST", body: JSON.stringify({ ids }),
+      });
+      toggleIds(ids, true);
+      setNotice(t("taskHistory.deleted", {
+        deleted: result.deleted, protected: result.protected_ids.length, missing: result.missing,
+      }));
+      await load();
+    } catch {
+      setError(t("taskHistory.deleteFailed"));
+    } finally {
+      setDeleting(false);
+    }
+  };
 
   const cancelTask = async (taskId: string) => {
     setTerminatingId(taskId);
@@ -190,7 +258,7 @@ export default function TaskHistory() {
           <span role="status" className="text-xs text-[var(--text-muted)]">
             {refreshed && t("taskHistory.refreshed")}
           </span>
-          <Button variant="outline" size="sm" onClick={() => void load(true)} disabled={loading} aria-busy={loading}>
+          <Button variant="outline" size="sm" onClick={() => { setSelected(new Set()); setNotice(""); void load(true); }} disabled={busy} aria-busy={loading}>
             <RefreshCw className={cn("mr-1.5 h-4 w-4", loading && "animate-spin")} />
             {loading ? t("taskHistory.refreshing") : t("common.refresh")}
           </Button>
@@ -226,8 +294,9 @@ export default function TaskHistory() {
       <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-card)]">
         <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] px-3 py-3">
           <select
-            className="control-surface control-surface-compact w-auto min-w-36"
+            className="control-surface control-surface-compact w-auto! min-w-36"
             value={status}
+            disabled={deleting}
             onChange={(event) => {
               setStatus(event.target.value);
               setOffset(0);
@@ -240,8 +309,9 @@ export default function TaskHistory() {
             ))}
           </select>
           <select
-            className="control-surface control-surface-compact w-auto min-w-36"
+            className="control-surface control-surface-compact w-auto! min-w-36"
             value={type}
+            disabled={deleting}
             onChange={(event) => {
               setType(event.target.value);
               setOffset(0);
@@ -254,8 +324,9 @@ export default function TaskHistory() {
             ))}
           </select>
           <select
-            className="control-surface control-surface-compact w-auto min-w-36"
+            className="control-surface control-surface-compact w-auto! min-w-36"
             value={platform}
+            disabled={deleting}
             onChange={(event) => {
               setPlatform(event.target.value);
               setOffset(0);
@@ -269,12 +340,34 @@ export default function TaskHistory() {
             ))}
           </select>
           {(status || platform || type) && (
-            <Button variant="ghost" size="sm" onClick={resetFilters}>
+            <Button variant="ghost" size="sm" onClick={resetFilters} disabled={deleting}>
               {t("common.clear")}
             </Button>
           )}
         </div>
 
+        <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] px-3 py-2">
+          <Button variant="outline" size="sm" disabled={busy || !pageIds.length}
+            onClick={() => toggleIds(pageIds, pageSelected)}>
+            {t(pageSelected ? "records.unselectPage" : "accounts.selectPage")}
+          </Button>
+          <Button variant="outline" size="sm" disabled={busy || !total || (!!status && !isTerminalTaskStatus(status))}
+            onClick={selectAll}>
+            {t(selecting ? "accounts.selectingAll" : "records.all")}
+          </Button>
+          {selected.size > 0 && (
+            <Button variant="ghost" size="sm" disabled={busy} onClick={() => setSelected(new Set())}>
+              {t("records.clear")}
+            </Button>
+          )}
+          <span className="text-xs text-[var(--text-muted)]">{t("taskHistory.finishedOnly")}</span>
+          <Button variant="outline" size="sm" className="ml-auto text-red-500" disabled={busy || !selected.size}
+            onClick={() => deleteRecords([...selected])}>
+            <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+            {deleting ? t("common.deleting") : t("records.delete", { count: selected.size })}
+          </Button>
+        </div>
+        {notice && <p role="status" className="px-3 py-2 text-xs text-[var(--text-secondary)]">{notice}</p>}
         {error && (
           <div role="alert" className="border-b border-red-500/20 bg-red-500/10 px-3 py-2 text-sm text-red-400">
             {error}
@@ -285,6 +378,12 @@ export default function TaskHistory() {
           <table className="w-full min-w-[900px] text-sm">
             <thead>
               <tr className="border-b border-[var(--border)] text-[var(--text-muted)]">
+                <th className="w-10 px-3 py-2 text-left">
+                  <input type="checkbox" className="checkbox-accent" aria-label={t("accounts.selectPage")}
+                    ref={node => { if (node) node.indeterminate = checked > 0 && !pageSelected; }}
+                    checked={pageSelected} disabled={busy || !pageIds.length}
+                    onChange={() => toggleIds(pageIds, pageSelected)} />
+                </th>
                 <th className="px-3 py-2 text-left">{t("taskHistory.taskId")}</th>
                 <th className="px-3 py-2 text-left">{t("taskHistory.type")}</th>
                 <th className="px-3 py-2 text-left">{t("common.platform")}</th>
@@ -298,11 +397,18 @@ export default function TaskHistory() {
             <tbody>
               {items.map((task) => {
                 const percent = progressPercent(task);
+                const finished = isTerminalTaskStatus(task.status);
                 return (
                   <tr
                     key={task.id}
-                    className="border-b border-[var(--border-soft)] hover:bg-[var(--bg-hover)]"
+                    className={cn("border-b border-[var(--border-soft)] hover:bg-[var(--bg-hover)]",
+                      selected.has(task.id) && "bg-[var(--accent-soft)]")}
                   >
+                    <td className="px-3 py-3 align-top">
+                      <input type="checkbox" className="checkbox-accent" aria-label={task.id}
+                        checked={selected.has(task.id)} disabled={busy || !finished}
+                        onChange={() => toggleIds([task.id], selected.has(task.id))} />
+                    </td>
                     <td className="px-3 py-3 align-top">
                       <div className="max-w-[220px] truncate font-mono text-xs text-[var(--text-secondary)]">
                         {task.id}
@@ -346,17 +452,25 @@ export default function TaskHistory() {
                         <Button
                           variant="outline"
                           size="sm"
+                          disabled={deleting}
                           onClick={() => setSelectedTaskId(task.id)}
                         >
                           <Eye className="mr-1 h-3.5 w-3.5" />
                           {t("taskHistory.viewLogs")}
                         </Button>
+                        {finished && (
+                          <Button variant="ghost" size="sm" className="text-red-500" disabled={busy}
+                            aria-label={`${t("common.delete")} ${task.id}`} title={t("common.delete")}
+                            onClick={() => deleteRecords([task.id])}>
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        )}
                         {isCancellableTaskStatus(task.status) && (
                           <Button
                             variant="outline"
                             size="sm"
                             onClick={() => cancelTask(task.id)}
-                            disabled={terminatingId === task.id}
+                            disabled={busy}
                             className="text-amber-500 hover:text-amber-400"
                           >
                             <Square className="mr-1 h-3.5 w-3.5" />
@@ -389,7 +503,7 @@ export default function TaskHistory() {
             <Button
               variant="outline"
               size="sm"
-              disabled={offset <= 0}
+              disabled={busy || offset <= 0}
               onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
             >
               {t("taskHistory.prevPage")}
@@ -397,7 +511,7 @@ export default function TaskHistory() {
             <Button
               variant="outline"
               size="sm"
-              disabled={offset + PAGE_SIZE >= total}
+              disabled={busy || offset + PAGE_SIZE >= total}
               onClick={() => setOffset(offset + PAGE_SIZE)}
             >
               {t("taskHistory.nextPage")}

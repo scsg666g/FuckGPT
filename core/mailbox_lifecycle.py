@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import delete, update
+from sqlalchemy import delete, func, or_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, select
@@ -734,6 +734,60 @@ class MailboxAllocationLifecycle:
                 return None
             session.expunge(resource)
             return resource
+
+    @classmethod
+    def purge_resources(cls, session: Session, ids: list[int], versions: dict[str, str]):
+        """Permanently remove confirmed local resources, never their platform accounts."""
+        removed = set()
+        protected = set()
+        addresses = set()
+        resource = MailboxResourceModel
+        allocation = MailboxAllocationModel
+        link = MailboxAccountLinkModel
+        graph = ProviderResourceModel
+        for offset in range(0, len(ids), 400):
+            batch = ids[offset:offset + 400]
+            active = select(allocation.resource_id).where(allocation.status == ALLOCATION_ACTIVE)
+            rows = session.exec(
+                select(resource.id, resource.provider_account_id, resource.provider_name, resource.address,
+                       resource.status, resource.updated_at, resource.id.in_(active).label("active"))
+                .where(resource.id.in_(batch)).with_for_update()
+            ).all()
+            parents = set()
+            targets = []
+            for row in rows:
+                key = cls.public_resource_id(row.id)
+                if (row.active or row.status == RESOURCE_ALLOCATED or
+                        (key in versions and versions[key] != serialize_datetime(row.updated_at))):
+                    protected.add(key)
+                    continue
+                targets.append(row.id)
+                removed.add(key)
+                parents.add(row.provider_account_id)
+                addresses.add((_text(row.provider_name).lower(), _normalize_address(row.address)))
+            if not targets:
+                continue
+
+            # Remove only matching legacy projections that would otherwise display a stale binding.
+            projections = (
+                select(graph.id).select_from(link)
+                .join(resource, resource.id == link.resource_id)
+                .join(graph, graph.account_id == link.account_id)
+                .where(link.resource_id.in_(targets), graph.provider_type == "mailbox",
+                       graph.resource_type == "mailbox", graph.provider_name == resource.provider_name,
+                       or_(func.lower(graph.handle) == func.lower(resource.address),
+                           graph.resource_identifier == resource.resource_identifier))
+            )
+            session.execute(delete(graph).where(graph.id.in_(projections)).execution_options(synchronize_session=False))
+            session.execute(delete(link).where(link.resource_id.in_(targets)))
+            session.execute(delete(allocation).where(allocation.resource_id.in_(targets)))
+            session.execute(delete(resource).where(resource.id.in_(targets)))
+            parent = MailboxProviderAccountModel
+            session.execute(delete(parent).where(
+                parent.id.in_(parents),
+                ~select(resource.id).where(resource.provider_account_id == parent.id).exists(),
+            ).execution_options(synchronize_session=False))
+        return removed, protected, addresses
 
     def archive_resource(self, resource_id: int, *, reason: str = "用户归档") -> bool:
         now = _utcnow()

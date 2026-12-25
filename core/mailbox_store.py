@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import threading
 import uuid
+from contextlib import ExitStack
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -241,6 +242,76 @@ class MailboxStore:
                 _write_list(MAILBOX_ACCOUNTS_FILE, items)
                 return next_item
         return None
+
+    def purge_resources(self, ids: list[str], versions: dict[str, str]) -> dict:
+        from sqlmodel import Session
+
+        from core import db
+        from core.mailbox_lifecycle import MailboxAllocationLifecycle
+
+        requested = set(ids)
+        canonical = []
+        for key in requested:
+            if key.startswith("mbr_"):
+                number = MailboxAllocationLifecycle.parse_public_resource_id(key)
+                if not number or not 0 < number < 2**63 or key != f"mbr_{number}":
+                    raise ValueError("邮箱资源 ID 无效")
+                canonical.append(number)
+
+        # Restore compatibility files if a later write or the database commit fails.
+        with _LOCK, ExitStack() as rollback:
+            with Session(db.engine) as session, session.begin():
+                if session.get_bind().dialect.name == "sqlite":
+                    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                removed, protected, addresses = MailboxAllocationLifecycle.purge_resources(
+                    session, canonical, versions
+                )
+                if MAILBOX_ADDRESSES_FILE.exists():
+                    self._purge_legacy(requested, versions, addresses, removed, protected, rollback)
+            rollback.pop_all()
+        return {"deleted": len(removed), "protected_ids": sorted(protected),
+                "missing": len(requested - removed - protected)}
+
+    def _purge_legacy(self, requested, versions, addresses, removed, protected, rollback):
+        # Unlike compatibility reads, a malformed file must never be treated as an empty one on write.
+        def read(path):
+            rows = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+            if not isinstance(rows, list) or not all(isinstance(item, dict) for item in rows):
+                raise ValueError("邮箱历史文件格式错误")
+            return rows
+
+        accounts = read(MAILBOX_ACCOUNTS_FILE)
+        rows = read(MAILBOX_ADDRESSES_FILE)
+        links = read(ACCOUNT_MAILBOX_LINKS_FILE)
+        discarded = set()
+        parents = set()
+        for item in self._legacy_resources(accounts, rows, links):
+            key = item["id"]
+            # A migrated JSON duplicate must not reappear after its SQLite row is deleted.
+            duplicate = (_text(item["provider"]).lower(), _text(item["address"]).lower()) in addresses
+            if key in requested:
+                if not duplicate and (item["status"] == "allocated" or
+                                      (key in versions and versions[key] != item["updated_at"])):
+                    protected.add(key)
+                    continue
+                removed.add(key)
+            elif not duplicate:
+                continue
+            discarded.add(key)
+            parents.add(item["mailbox_account_id"])
+        if not discarded:
+            return
+        kept = [row for row in rows if row.get("id") not in discarded]
+        remaining_parents = {row.get("mailbox_account_id") for row in kept}
+        orphaned = parents - remaining_parents
+        for path, before, after in (
+            (ACCOUNT_MAILBOX_LINKS_FILE, links, [r for r in links if r.get("mailbox_address_id") not in discarded]),
+            (MAILBOX_ADDRESSES_FILE, rows, kept),
+            (MAILBOX_ACCOUNTS_FILE, accounts, [r for r in accounts if r.get("id") not in orphaned]),
+        ):
+            if before != after:
+                _write_list(path, after)
+                rollback.callback(_write_list, path, before)
 
     def delete_account(self, account_id: str) -> bool:
         account_id = _text(account_id)

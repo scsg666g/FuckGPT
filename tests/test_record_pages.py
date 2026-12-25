@@ -7,7 +7,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy import insert, inspect, text
 from sqlmodel import Session, select
 
-from api import accounts, mailboxes
+from api import accounts, mailboxes, tasks
+from application.tasks import append_task_event
 from core import db, mailbox_store
 from core.mailbox_lifecycle import MailboxAllocationLifecycle
 
@@ -19,6 +20,7 @@ def records(monkeypatch, tmp_path):
     app = FastAPI()
     app.include_router(accounts.router)
     app.include_router(mailboxes.router)
+    app.include_router(tasks.router)
     with db.engine.begin() as conn:
         conn.execute(insert(db.AccountModel.__table__), [
             dict(id=i, platform="test", email=f"{i}@example.org", password="") for i in range(1, 403)
@@ -128,3 +130,126 @@ def test_page_preserves_json_only_addresses_and_deduplicates(records):
     assert data["total"] == 4
     assert [item["id"] for item in data["items"]][:2] == ["mbr_3", "legacy"]
     assert all("metadata" not in item for item in data["items"])
+
+
+def test_task_selection_and_delete_protects_active_and_new_tasks(records):
+    states = ["failed"] * 405 + ["running", "pending", "cancel_requested", "claimed", "cancelled"]
+    with db.engine.begin() as conn:
+        conn.execute(insert(db.TaskModel.__table__), [
+            dict(id=str(i), platform="test" if i else "other", type="example", status=state)
+            for i, state in enumerate(states)
+        ])
+        conn.execute(insert(db.TaskEventModel.__table__), [dict(task_id=str(i)) for i in range(len(states))])
+    ids = records.get("/tasks/deletable-ids?status=failed&platform=test&type=example").json()["ids"]
+    assert set(ids) == {str(i) for i in range(1, 405)}
+    with db.engine.begin() as conn:
+        conn.execute(text("UPDATE tasks SET status='succeeded' WHERE id='405'"))
+    result = records.post("/tasks/batch-delete", json={"ids": [*ids, "1", "406", "407", "408", "missing"]}).json()
+    assert result["deleted"] == 404 and result["missing"] == 1
+    assert set(result["protected_ids"]) == {"406", "407", "408"}
+    assert records.delete("/tasks/406").status_code == 409
+    assert records.delete("/tasks/409").status_code == 200
+    assert records.delete("/tasks/409").status_code == 404
+    assert append_task_event("409", "late final state") == {}
+    assert records.post("/tasks/batch-delete", json={"ids": []}).status_code == 422
+    with Session(db.engine) as session:
+        expected = {"0", "405", "406", "407", "408"}
+        assert set(session.exec(select(db.TaskModel.id))) == expected
+        assert set(session.exec(select(db.TaskEventModel.task_id))) == expected
+
+
+def test_mailbox_purge_preserves_accounts_and_shared_parent(records):
+    with db.engine.begin() as conn:
+        conn.execute(insert(db.ProviderResourceModel.__table__), [
+            dict(account_id=1, provider_name="test", resource_type="mailbox", handle=address)
+            for address in ("box_1@example.org", "another@example.org")
+        ])
+    assert records.get("/mailboxes/resources?page=1&status=any").json()["total"] == 4
+    assert records.delete("/mailboxes/resources/mbr_1").json()["deleted"] == 1
+    assert records.get("/mailboxes/resources/mbr_1").status_code == 404
+    with Session(db.engine) as session:
+        assert session.get(db.AccountModel, 1)
+        assert session.get(db.MailboxProviderAccountModel, 1)
+        assert not session.exec(select(db.MailboxAccountLinkModel)).all()
+        assert not session.exec(select(db.MailboxAllocationModel)).all()
+        assert session.exec(select(db.ProviderResourceModel.handle)).all() == ["another@example.org"]
+    data = records.get("/mailboxes/resources?page=1&status=any&select_all=true").json()
+    versions = {row["id"]: row["updated_at"] for row in data["items"]}
+    result = records.post("/mailboxes/resources/batch-delete", json={
+        "ids": [*versions, "mbr_1", "mbr_2"], "versions": versions,
+    }).json()
+    assert result == {"deleted": 3, "missing": 1, "protected_ids": []}
+    with Session(db.engine) as session:
+        assert not session.exec(select(db.MailboxResourceModel)).all()
+        assert not session.get(db.MailboxProviderAccountModel, 1)
+        assert not session.execute(text("PRAGMA foreign_key_check")).all()
+
+
+def test_mailbox_delete_rechecks_version_and_active_allocation(records):
+    with db.engine.begin() as conn:
+        conn.execute(insert(db.MailboxAllocationModel.__table__), dict(
+            id="active", resource_id=3, attempt_id="current", status="active",
+        ))
+    result = records.post("/mailboxes/resources/batch-delete", json={
+        "ids": ["mbr_2", "mbr_3"], "versions": {"mbr_2": "old"},
+    }).json()
+    assert result == {"deleted": 0, "protected_ids": ["mbr_2", "mbr_3"], "missing": 0}
+    assert records.delete("/mailboxes/resources/mbr_3").status_code == 409
+    assert records.post("/mailboxes/resources/batch-delete", json={"ids": []}).status_code == 422
+
+
+def test_mailbox_delete_addresses_deduplicated_legacy_rows(records):
+    mailbox_store.MAILBOX_ACCOUNTS_FILE.write_text(json.dumps([{"id": "old", "provider": "test"}]))
+    mailbox_store.MAILBOX_ADDRESSES_FILE.write_text(json.dumps([
+        {"id": "alias", "mailbox_account_id": "old", "address": "alias@example.org"},
+        {"id": "keep", "mailbox_account_id": "old", "address": "another@example.org"},
+        {"id": "duplicate", "mailbox_account_id": "old", "address": "BOX_1@example.org"},
+    ]))
+    mailbox_store.ACCOUNT_MAILBOX_LINKS_FILE.write_text(json.dumps([{"mailbox_address_id": "alias"}]))
+    data = records.post("/mailboxes/resources/batch-delete", json={"ids": ["alias", "mbr_1"]}).json()
+    assert data["deleted"] == 2
+    store = mailbox_store.MailboxStore()
+    assert [row["id"] for row in store.list_addresses()] == ["keep"]
+    assert store.list_accounts() and not store.list_links()
+    assert records.get("/mailboxes/resources?page=1&status=any").json()["total"] == 4
+
+
+def test_mailbox_file_failure_rolls_back_database_and_links(records, monkeypatch):
+    mailbox_store.MAILBOX_ACCOUNTS_FILE.write_text(json.dumps([{"id": "old", "provider": "test"}]))
+    mailbox_store.MAILBOX_ADDRESSES_FILE.write_text(json.dumps([
+        {"id": "alias", "mailbox_account_id": "old", "address": "alias@example.org"},
+    ]))
+    links = [{"mailbox_address_id": "alias"}]
+    mailbox_store.ACCOUNT_MAILBOX_LINKS_FILE.write_text(json.dumps(links))
+    write = mailbox_store._write_list
+
+    def fail(path, rows):
+        if path == mailbox_store.MAILBOX_ADDRESSES_FILE:
+            raise OSError("simulated write failure")
+        write(path, rows)
+
+    monkeypatch.setattr(mailbox_store, "_write_list", fail)
+    result = records.post("/mailboxes/resources/batch-delete", json={"ids": ["alias", "mbr_1"]})
+    assert result.status_code == 409
+    assert mailbox_store.MailboxStore().list_links() == links
+    with Session(db.engine) as session:
+        assert session.get(db.MailboxResourceModel, 1)
+        assert session.exec(select(db.MailboxAccountLinkModel.account_id)).one() == 1
+        assert len(session.exec(select(db.MailboxAllocationModel)).all()) == 2
+
+
+@pytest.mark.parametrize("orphan", [False, True])
+def test_full_history_delete_never_removes_unrelated_events(records, orphan):
+    ids = [str(i) for i in range(401)]
+    with db.engine.begin() as conn:
+        conn.execute(insert(db.TaskModel.__table__), [
+            dict(id=key, type="example", status="succeeded") for key in ids
+        ])
+        conn.execute(insert(db.TaskEventModel.__table__), [
+            dict(task_id=key) for key in ids + (["unrelated"] if orphan else [])
+        ])
+    result = records.post("/tasks/batch-delete", json={"ids": [*ids, "0", "missing"]}).json()
+    assert result["deleted"] == len(ids) and result["missing"] == 1
+    with Session(db.engine) as session:
+        assert not session.exec(select(db.TaskModel)).all()
+        assert session.exec(select(db.TaskEventModel.task_id)).all() == (["unrelated"] if orphan else [])

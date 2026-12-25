@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Copy, RefreshCw, RotateCcw, Search, Trash2, UserPlus, X } from "lucide-react";
+import { Archive, Copy, RefreshCw, RotateCcw, Search, Trash2, UserPlus, X } from "lucide-react";
 import { apiFetch } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -116,6 +116,7 @@ const compactTimeFormat = new Intl.DateTimeFormat(undefined, {
 
 const statusOptions = [
   { value: "all", label: "全部未归档" },
+  { value: "any", label: "全部记录（含归档）" },
   { value: "available", label: "台账可用" },
   { value: "outside_api_pool", label: "未加入当前池" },
   { value: "allocated", label: "已分配" },
@@ -202,12 +203,14 @@ function StatusPill({ status }: { status?: string }) {
 }
 
 function ActionMenu({
+  disabled,
   resource,
   onDetail,
   onAction,
 }: {
   resource: MailboxResource;
   onDetail: () => void;
+  disabled: boolean;
   onAction: (resource: MailboxResource, action: string) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -258,7 +261,7 @@ function ActionMenu({
   return (
     <div className="flex items-center justify-end gap-2">
       <button onClick={onDetail} className="table-action-btn">详情</button>
-      <button ref={triggerRef} onClick={() => setOpen((value) => !value)} className="table-action-btn">更多 ▾</button>
+      <button ref={triggerRef} disabled={disabled} onClick={() => setOpen((value) => !value)} className="table-action-btn">更多 ▾</button>
       {open && typeof document !== "undefined" && createPortal(
         <div
           ref={menuRef}
@@ -286,7 +289,7 @@ function ActionMenu({
             {resource.status === "pending_review" ? "恢复可用" : "释放邮箱"}
           </button>
           <div className="my-1 border-t border-[var(--border)]/70" />
-          <button onClick={() => run("delete")} className="w-full px-3 py-2 text-left text-xs text-[#f0b0b0] transition-colors hover:bg-[rgba(239,68,68,0.08)] hover:text-[#ffd5d5]">
+          <button onClick={() => run("archive")} className="w-full px-3 py-2 text-left text-xs text-[#f0b0b0] transition-colors hover:bg-[rgba(239,68,68,0.08)] hover:text-[#ffd5d5]">
             归档记录
           </button>
         </div>,
@@ -673,14 +676,25 @@ export default function MailboxResources() {
   const detailRequest = useRef<AbortController | null>(null);
   const tableScroll = useRef<HTMLDivElement>(null);
   const pool = payload.api_mailbox_pool;
+  const deleting = bulkAction === "purge";
+  const statusChips = [
+    { value: "any", label: "总计", count: Object.values(payload.counts).reduce((sum, n) => sum + n, 0) },
+    { value: "bound", label: "已绑定", count: payload.counts.bound ?? 0 },
+    { value: "allocated", label: "已分配", count: payload.counts.allocated ?? 0 },
+    { value: "available", label: "台账可用", count: payload.counts.available ?? 0 },
+    { value: "archived", label: "已归档", count: payload.counts.archived ?? 0 },
+  ];
 
-  const { items: pageResources, total, counts, providers } = payload;
+  const { items: pageResources, total, providers } = payload;
   const totalPages = Math.max(1, Math.ceil(total / MAILBOX_PAGE_SIZE));
   const currentPage = Math.min(page, totalPages);
   const pageStart = (currentPage - 1) * MAILBOX_PAGE_SIZE;
   const selectedResources = useMemo(() => [...selected.values()], [selected]);
   const selectedCount = selected.size;
-  const allVisibleSelected = total > 0 && selectedCount === total && pageResources.every(item => selected.has(item.id));
+  const checkedOnPage = pageResources.filter(item => selected.has(item.id)).length;
+  const allPageSelected = checkedOnPage > 0 && checkedOnPage === pageResources.length;
+  const allVisibleSelected = total > 0 && selectedCount === total && allPageSelected;
+  const deletable = selectedResources.filter(item => item.status !== "allocated");
   const selectedRegistrableCount = selectedResources.filter((item) => item.status === "available" && !item.chatgpt_account_id).length;
   const selectedRestorableCount = selectedResources.filter((item) => item.status === "pending_review" && item.mailbox_address_id && item.allocation_id).length;
   const filters = new URLSearchParams({ status: statusFilter, provider: providerFilter, search }).toString();
@@ -714,6 +728,17 @@ export default function MailboxResources() {
     });
   };
 
+  const togglePage = () => {
+    setSelected(current => {
+      const next = new Map(current);
+      for (const resource of pageResources) {
+        if (allPageSelected) next.delete(resource.id);
+        else next.set(resource.id, resource);
+      }
+      return next;
+    });
+  };
+
   const toggleVisible = async () => {
     if (allVisibleSelected) {
       setSelected(new Map());
@@ -727,7 +752,9 @@ export default function MailboxResources() {
       const data: MailboxPayload = await apiFetch(
         `/mailboxes/resources?summary=true&page=1&select_all=true&${filters}`, { signal: request.signal },
       );
-      if (!request.signal.aborted) setSelected(new Map(data.items.map(item => [item.id, item])));
+      if (request.signal.aborted) return;
+      if (data.items.length !== data.total) throw new Error("未能获取完整筛选结果");
+      setSelected(new Map(data.items.map(item => [item.id, item])));
     } catch {
       if (!request.signal.aborted) setError("全选筛选结果失败，请重试。");
     } finally {
@@ -808,7 +835,35 @@ export default function MailboxResources() {
     await load();
   };
 
-  const deleteMailbox = async (resource: MailboxResource) => {
+  const permanentlyDelete = async (items: MailboxResource[]) => {
+    if (selectionDisabled || !items.length) return;
+    const target = items.length === 1 ? items[0].address : `选中的 ${items.length} 条邮箱资源`;
+    if (!confirm(`永久删除 ${target}？\n\n将同时删除本地绑定和分配历史，无法撤销。不会删除 ChatGPT 账号或修改外部邮箱池。池内地址可能再次可分配。正在使用的邮箱会跳过。`)) return;
+    setBulkAction("purge");
+    setError("");
+    setNotice("");
+    try {
+      const ids = items.map(item => item.id);
+      const versions = Object.fromEntries(items.map(item => [item.id, item.updated_at ?? ""]));
+      const result = await apiFetch("/mailboxes/resources/batch-delete", {
+        method: "POST", body: JSON.stringify({ ids, versions }),
+      });
+      setSelected(current => {
+        const next = new Map(current);
+        for (const id of ids) next.delete(id);
+        return next;
+      });
+      if (detail && ids.includes(detail.resource.id)) setDetail(null);
+      setNotice(`已永久删除 ${result.deleted} 条，正在使用或已变更跳过 ${result.protected_ids.length} 条，已不存在 ${result.missing} 条。`);
+      await load();
+    } catch {
+      setError("未确认删除结果，请刷新列表并核对记录。");
+    } finally {
+      setBulkAction("");
+    }
+  };
+
+  const archiveMailbox = async (resource: MailboxResource) => {
     if (!confirm(`归档邮箱 ${resource.address}？资源会从日常使用中隐藏，但分配和绑定历史会保留。`)) return;
     await apiFetch(`/mailboxes/accounts/${resource.mailbox_account_id}`, { method: "DELETE" });
     if (detail?.resource.id === resource.id) setDetail(null);
@@ -925,7 +980,7 @@ export default function MailboxResources() {
         if (failures.length) setError(`恢复失败的邮箱保留选中状态。${failures[0]}`);
         return;
       }
-      if (action === "delete") {
+      if (action === "archive") {
         const accountIds = Array.from(new Set(items.map((item) => item.mailbox_account_id).filter(Boolean)));
         if (accountIds.length === 0) throw new Error("选中项里没有可归档资源");
         if (!confirm(`归档 ${accountIds.length} 个邮箱资源？分配和绑定历史会保留。`)) return;
@@ -968,7 +1023,7 @@ export default function MailboxResources() {
         await load();
         setNotice(`已恢复邮箱 ${resource.address}`);
       }
-      if (action === "delete") await deleteMailbox(resource);
+      if (action === "archive") await archiveMailbox(resource);
     } catch (exc: any) {
       setError(exc?.message || "操作失败");
     }
@@ -1006,35 +1061,41 @@ export default function MailboxResources() {
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
             <input
               value={searchDraft}
+              disabled={Boolean(bulkAction)}
               onChange={(event) => setSearchDraft(event.target.value)}
               placeholder="搜索邮箱、来源、账号"
               className="control-surface control-surface-compact pl-8"
             />
           </div>
-          <select className="control-surface control-surface-compact w-auto min-w-28" value={statusFilter} onChange={(event) => { setStatusFilter(event.target.value); setPage(1); }}>
+          <select className="control-surface control-surface-compact w-auto! min-w-28" value={statusFilter} disabled={Boolean(bulkAction)} onChange={(event) => { setStatusFilter(event.target.value); setPage(1); }}>
             {statusOptions.map((option) => (
               <option key={option.value} value={option.value}>{option.label}</option>
             ))}
           </select>
-          <select className="control-surface control-surface-compact w-auto min-w-32" value={providerFilter} onChange={(event) => { setProviderFilter(event.target.value); setPage(1); }}>
+          <select className="control-surface control-surface-compact w-auto! min-w-32" value={providerFilter} disabled={Boolean(bulkAction)} onChange={(event) => { setProviderFilter(event.target.value); setPage(1); }}>
             <option value="all">全部 Provider</option>
             {providers.map((provider) => (
               <option key={provider} value={provider}>{provider}</option>
             ))}
           </select>
           <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)]">
-            <span className="rounded border border-[var(--border)] bg-[var(--bg-card)] px-2 py-1">总计 {Object.values(counts).reduce((sum, n) => sum + n, 0)}</span>
-            {selectedCount ? <span className="rounded border border-[var(--accent-edge)] bg-[var(--accent-soft)] px-2 py-1 text-[var(--text-primary)]">已选 {selectedCount}</span> : null}
-            <span className="rounded border border-[var(--border)] bg-[var(--bg-card)] px-2 py-1">已绑定 {counts.bound ?? 0}</span>
-            <span className="rounded border border-[var(--border)] bg-[var(--bg-card)] px-2 py-1">已分配 {counts.allocated ?? 0}</span>
-            <button
-              type="button"
-              aria-pressed={statusFilter === "available"}
-              className={`rounded border px-2 py-1 ${statusFilter === "available" ? "border-[var(--accent-edge)] bg-[var(--accent-soft)] text-[var(--text-primary)]" : "border-[var(--border)] bg-[var(--bg-card)]"}`}
-              onClick={() => { setStatusFilter(statusFilter === "available" ? "all" : "available"); setPage(1); }}
-            >
-              台账可用 {counts.available ?? 0}
-            </button>
+            {statusChips.map(chip => (
+              <button key={chip.value} type="button" aria-pressed={statusFilter === chip.value}
+                disabled={Boolean(bulkAction)}
+                title={chip.value === "any" ? "查看全部记录，含已归档" : chip.label}
+                className={`rounded border px-2 py-1 hover:border-[var(--accent-edge)] ${statusFilter === chip.value ? "border-[var(--accent-edge)] bg-[var(--accent-soft)] text-[var(--text-primary)]" : "border-[var(--border)] bg-[var(--bg-card)]"}`}
+                onClick={() => {
+                  if (chip.value === "any") {
+                    setSearchDraft("");
+                    setSearch("");
+                    setProviderFilter("all");
+                  }
+                  setStatusFilter(statusFilter === chip.value ? "all" : chip.value);
+                  setPage(1);
+                }}>
+                {chip.label} {chip.count}
+              </button>
+            ))}
             {pool && "allocatable" in pool && (
               <span
                 className="rounded border border-[var(--border)] bg-[var(--bg-card)] px-2 py-1"
@@ -1043,18 +1104,38 @@ export default function MailboxResources() {
                 当前池可分配 {pool.allocatable} / {pool.total}
               </span>
             )}
-            {Boolean(counts.archived) && (
-              <span className="rounded border border-[var(--border)] bg-[var(--bg-card)] px-2 py-1">已归档 {counts.archived}</span>
-            )}
           </div>
           <div className="ml-auto text-xs text-[var(--text-muted)]">匹配 {total}</div>
         </div>
         {pool && "error" in pool && (
           <p role="status" className="px-3 pb-3 text-xs text-amber-600 dark:text-amber-400">{pool.error}</p>
         )}
+        <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border)] px-3 py-2">
+          <Button variant="outline" size="sm" disabled={!pageResources.length || selectionDisabled} onClick={togglePage}>
+            {allPageSelected ? "取消本页" : "全选本页"}
+          </Button>
+          <Button variant="outline" size="sm" disabled={!total || selectionDisabled} onClick={toggleVisible}
+            title="跨页选择当前筛选结果。点总计可包含已归档记录。">
+            {selectingAll ? "选择中…" : allVisibleSelected ? "取消全选" : "全选筛选结果"}
+          </Button>
+          {statusFilter === "all" && !!payload.counts.archived && (
+            <span className="text-xs text-[var(--text-muted)]">点“总计”可包含已归档记录</span>
+          )}
+          {selectedCount > 0 && <>
+            <Button variant="ghost" size="sm" onClick={() => setSelected(new Map())} disabled={selectionDisabled}>
+              取消选择
+            </Button>
+            <span className="text-xs text-[var(--text-muted)]">已选 {selectedCount}</span>
+          </>}
+          <Button variant="outline" size="sm" className="ml-auto text-red-500"
+            disabled={selectionDisabled || !deletable.length} onClick={() => permanentlyDelete(deletable)}
+            title="永久删除所选资源及其绑定和分配历史，跳过已分配的邮箱">
+            <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+            {deleting ? "删除中…" : `删除已选 (${deletable.length})`}
+          </Button>
+        </div>
         {selectedCount > 0 ? (
           <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border)] px-3 py-2">
-            <span className="mr-1 text-xs text-[var(--text-muted)]">选中 {selectedCount}</span>
             <Button variant="outline" size="sm" onClick={() => runBulkAction("copy")} disabled={selectionDisabled} className="h-7 px-2.5 text-xs">
               <Copy className="mr-1.5 h-3.5 w-3.5" />
               复制
@@ -1067,12 +1148,9 @@ export default function MailboxResources() {
               <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
               释放
             </Button>
-            <Button variant="outline" size="sm" onClick={() => runBulkAction("delete")} disabled={selectionDisabled} className="h-7 px-2.5 text-xs text-red-400 hover:text-red-300">
-              <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+            <Button variant="outline" size="sm" onClick={() => runBulkAction("archive")} disabled={selectionDisabled} className="h-7 px-2.5 text-xs">
+              <Archive className="mr-1.5 h-3.5 w-3.5" />
               归档资源
-            </Button>
-            <Button variant="ghost" size="sm" onClick={() => setSelected(new Map())} disabled={selectionDisabled} className="h-7 px-2.5 text-xs">
-              取消选择
             </Button>
             <Button variant="outline" size="sm" onClick={() => runBulkAction("restore")} disabled={selectionDisabled || selectedRestorableCount === 0} className="h-7 px-2.5 text-xs">
               <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
@@ -1087,35 +1165,28 @@ export default function MailboxResources() {
           <table className="table-fixed w-full min-w-[960px] text-sm">
             <colgroup>
               <col className="w-10" />
-              <col className="w-[36%]" />
+              <col className="w-[31%]" />
               <col className="w-[11%]" />
               <col className="w-[11%]" />
               <col className="w-[18%]" />
               <col className="w-[10%]" />
-              <col className="w-[12%]" />
+              <col className="w-[17%]" />
             </colgroup>
             <thead className="sticky top-0 z-10 bg-[var(--bg-pane)]/80">
               <tr className="border-b border-[var(--border)] text-xs font-medium uppercase tracking-wider text-[var(--text-muted)]">
                 <th className="w-10 px-3 py-2 text-left">
                   <input
                     type="checkbox"
-                    checked={allVisibleSelected}
-                    onChange={toggleVisible}
-                    disabled={!total || selectionDisabled}
-                    aria-label="全选筛选结果"
-                    title="全选筛选结果（含其他页）"
+                    ref={node => { if (node) node.indeterminate = checkedOnPage > 0 && !allPageSelected; }}
+                    checked={allPageSelected}
+                    onChange={togglePage}
+                    disabled={!pageResources.length || selectionDisabled}
+                    aria-label="全选本页"
+                    title="全选本页"
                     className="checkbox-accent rounded-[3px] border-[var(--border)] bg-transparent text-[var(--text-primary)] focus:ring-[var(--text-primary)] focus:ring-offset-0"
                   />
                 </th>
-                <th className="px-3 py-2 text-left">
-                  <div className="flex items-center gap-2">
-                    邮箱号
-                    <Button type="button" variant="outline" size="sm" className="h-6 px-2 text-xs"
-                      disabled={!total || selectionDisabled} onClick={toggleVisible}>
-                      {selectingAll ? "选择中…" : allVisibleSelected ? "取消全选" : "全选筛选结果"}
-                    </Button>
-                  </div>
-                </th>
+                <th className="px-3 py-2 text-left">邮箱号</th>
                 <th className="px-3 py-2 text-left">状态</th>
                 <th className="px-3 py-2 text-left">Provider</th>
                 <th className="px-3 py-2 text-left">ChatGPT 账号</th>
@@ -1147,6 +1218,7 @@ export default function MailboxResources() {
                   <td className="px-3 py-2.5 align-top" onClick={(event) => event.stopPropagation()}>
                     <input
                       type="checkbox"
+                      aria-label={resource.address}
                       checked={selected.has(resource.id)}
                       onChange={() => toggleOne(resource)}
                       disabled={selectionDisabled}
@@ -1187,7 +1259,14 @@ export default function MailboxResources() {
                   </td>
                   <td className="px-3 py-2.5 align-top" onClick={(event) => event.stopPropagation()}>
                     <div className="flex items-center justify-end opacity-60 transition-opacity group-hover:opacity-100">
+                      <button type="button" disabled={selectionDisabled || resource.status === "allocated"}
+                        onClick={() => permanentlyDelete([resource])} aria-label={`永久删除 ${resource.address}`}
+                        title={resource.status === "allocated" ? "邮箱正在使用" : "永久删除邮箱资源"}
+                        className="mr-1 rounded p-1 text-red-500 hover:bg-red-500/10 disabled:opacity-40">
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
                       <ActionMenu
+                        disabled={Boolean(bulkAction)}
                         resource={resource}
                         onDetail={() => openDetail(resource)}
                         onAction={handleAction}

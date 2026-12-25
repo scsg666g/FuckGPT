@@ -128,6 +128,29 @@ def list_mailbox_resources(
     return JSONResponse(payload) if page is not None else payload
 
 
+class ResourceDeleteRequest(BaseModel):
+    ids: list[str] = Field(min_length=1)
+    versions: dict[str, str] = Field(default_factory=dict)
+
+
+@router.post("/resources/batch-delete")
+def delete_mailbox_resources(body: ResourceDeleteRequest):
+    try:
+        return _store().purge_resources(body.ids, body.versions)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(409, "邮箱资源 ID 或历史文件异常，删除已中止") from exc
+
+
+@router.delete("/resources/{address_id}")
+def delete_mailbox_resource(address_id: str):
+    result = delete_mailbox_resources(ResourceDeleteRequest(ids=[address_id]))
+    if result["protected_ids"]:
+        raise HTTPException(409, "邮箱正在使用，不能删除")
+    if result["missing"]:
+        raise HTTPException(404, "邮箱资源不存在")
+    return result
+
+
 @router.get("/resources/{address_id}")
 def get_mailbox_resource(address_id: str, response: Response):
     detail = _store().get_resource_details(address_id)
