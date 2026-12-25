@@ -11,6 +11,7 @@ message endpoint.
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import re
 import threading
@@ -51,6 +52,10 @@ def _truthy(value: object) -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "on", "y"}
 
 
+_SHARE_MAIL_HOSTS = {
+    "mail.no-replyca.xyz": "icloud",
+    "manageh.shop": "icloud",
+}
 _PICKUP_HOST_PROVIDERS = {
     "flysms.xyz": "flysms",
     "www.flysms.xyz": "flysms",
@@ -73,6 +78,14 @@ def _pickup_provider(pickup_url: str) -> str:
     if not provider:
         raise ValueError("token 取件格式目前仅支持 flysms.xyz/flysms.top/icsms.top")
     return provider
+
+
+def _share_provider(api_url: str) -> str:
+    parsed = urlparse(api_url)
+    host = (parsed.hostname or "").lower()
+    if "/api/share/" in (parsed.path or "").lower() or host in _SHARE_MAIL_HOSTS:
+        return _SHARE_MAIL_HOSTS.get(host, "icloud")
+    return ""
 
 
 def _pickup_api_url(pickup_url: str) -> str:
@@ -104,7 +117,11 @@ def parse_api_mailbox_rows(text: str) -> list[ApiMailboxEntry]:
             parsed = urlparse(api_url)
             if parsed.scheme not in {"http", "https"} or not parsed.netloc:
                 raise ValueError(f"API 邮箱第 {line_number} 行 URL 无效，仅支持 http/https")
-            entry = ApiMailboxEntry(email=email, api_url=api_url)
+            entry = ApiMailboxEntry(
+                email=email,
+                api_url=api_url,
+                provider=_share_provider(api_url) or "generic",
+            )
         elif "---" in line:
             parts = [part.strip() for part in line.split("---", 2)]
             if len(parts) != 3:
@@ -380,7 +397,9 @@ class ApiMailboxPool(BaseMailbox):
                 api_url=api_url,
                 token=str(credentials.get("token") or "").strip(),
                 referer=str(credentials.get("referer") or "").strip(),
-                provider=str(credentials.get("provider") or "generic").strip() or "generic",
+                provider=str(credentials.get("provider") or "generic").strip()
+                or _share_provider(api_url)
+                or "generic",
             )
         account_key = str(account.email or "").strip().lower()
         for entry in self._entries():
@@ -395,6 +414,11 @@ class ApiMailboxPool(BaseMailbox):
             headers["X-Mailbox-Email"] = entry.email
             if entry.referer:
                 headers["Referer"] = entry.referer
+        if entry.provider == "icloud" or _share_provider(entry.api_url):
+            # Per-address share pages are often CDN cached; a resend must see
+            # the freshly delivered message instead of a stale snapshot.
+            headers["Cache-Control"] = "no-cache, no-store"
+            headers["Pragma"] = "no-cache"
         response = self.session.get(
             entry.api_url,
             headers=headers,
@@ -402,7 +426,7 @@ class ApiMailboxPool(BaseMailbox):
             timeout=self.request_timeout,
         )
         response.raise_for_status()
-        raw = str(response.text or "").strip()
+        raw = html.unescape(str(response.text or "")).strip()
         try:
             payload = response.json()
         except Exception:
@@ -421,6 +445,43 @@ class ApiMailboxPool(BaseMailbox):
         if not match:
             return ""
         return match.group(1) if match.groups() else match.group(0)
+
+    @staticmethod
+    def _visible_text(raw: str) -> str:
+        """Strip tags and style/script/CSS hex noise from an HTML mail page."""
+        text = str(raw or "")
+        if "<" not in text:
+            return text
+        text = re.sub(
+            r"(?is)<(style|script|head|svg)\b[^>]*>.*?</\1\s*>",
+            " ",
+            text,
+        )
+        text = re.sub(r"(?s)<[^>]+>", " ", text)
+        return html.unescape(text)
+
+    @classmethod
+    def _has_mail_content(cls, payload: object | None, raw: str) -> bool:
+        """Return False for empty-mailbox placeholder pages and empty JSON."""
+        if payload is not None:
+            if isinstance(payload, dict):
+                if payload.get("code") == 0 and not payload.get("data"):
+                    return False
+                return bool(payload)
+            if isinstance(payload, (list, tuple)):
+                return bool(payload)
+            if isinstance(payload, str):
+                return bool(payload.strip())
+            return True
+        text = cls._visible_text(raw)
+        if not text.strip():
+            return False
+        lowered = text.lower()
+        if any(marker in text for marker in ("暂未收到邮件", "暂无邮件", "尚未收到邮件")):
+            return False
+        if any(marker in lowered for marker in ("inbox is empty", "no emails yet", "no messages")):
+            return False
+        return True
 
     @classmethod
     def _extract_code(cls, payload: object | None, raw: str, code_pattern: str | None = None) -> str:
@@ -468,21 +529,22 @@ class ApiMailboxPool(BaseMailbox):
         if not text:
             return ""
         if code_pattern:
-            return cls._match_code(text, pattern)
+            return cls._match_code(cls._visible_text(text), pattern)
 
         exact = re.fullmatch(r"[\s\"']*(\d{6})[\s\"']*", text)
         if exact:
             return exact.group(1)
+        visible = cls._visible_text(text)
         labelled = re.search(
             r"(?:验证码|校验码|动态码|verification\s*code|one[- ]?time\s*code|otp|code)"
             r"[^0-9]{0,20}(\d{6})(?!\d)",
-            text,
+            visible,
             flags=re.IGNORECASE,
         )
         if labelled:
             return labelled.group(1)
 
-        safe_text = re.sub(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", " ", text, flags=re.IGNORECASE)
+        safe_text = re.sub(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", " ", visible, flags=re.IGNORECASE)
         safe_text = re.sub(r"https?://\S+", " ", safe_text, flags=re.IGNORECASE)
         candidates = list(dict.fromkeys(re.findall(DEFAULT_CODE_PATTERN, safe_text)))
         return candidates[0] if len(candidates) == 1 else ""
@@ -516,6 +578,8 @@ class ApiMailboxPool(BaseMailbox):
     def list_messages(self, account: MailboxAccount, limit: int = 10) -> list[dict]:
         del limit
         payload, raw = self._request(self._entry_for_account(account))
+        if not self._has_mail_content(payload, raw):
+            return []
         code = self._extract_code(payload, raw)
         link = _extract_verification_link(raw, "")
         subject = ""
@@ -523,6 +587,8 @@ class ApiMailboxPool(BaseMailbox):
         if isinstance(payload, dict):
             subject = str(payload.get("subject") or payload.get("title") or "")
             received_at = str(payload.get("received_at") or payload.get("receivedAt") or payload.get("created_at") or payload.get("timestamp") or "")
+        preview = self._visible_text(raw) if "<" in raw else raw
+        preview = re.sub(r"\s+", " ", preview).strip()[:1000]
         return [
             {
                 "id": next(iter(self._signatures(payload, raw)), ""),
@@ -530,7 +596,7 @@ class ApiMailboxPool(BaseMailbox):
                 "from": "",
                 "to": [account.email] if account.email else [],
                 "received_at": received_at,
-                "preview": raw[:1000],
+                "preview": preview,
                 "code": code,
                 "link": link,
                 "provider": "api_mailbox",
@@ -554,6 +620,11 @@ class ApiMailboxPool(BaseMailbox):
             self.raise_if_cancelled()
             try:
                 payload, raw = self._request(entry)
+                if not self._has_mail_content(payload, raw):
+                    seen.update(self._signatures(payload, raw))
+                    if self.poll_interval > 0:
+                        self._sleep_interruptibly(self.poll_interval)
+                    continue
                 code = self._extract_code(payload, raw, code_pattern=code_pattern)
                 signatures = self._signatures(payload, raw)
                 code_signature = f"code:{code}" if code else ""
@@ -582,7 +653,12 @@ class ApiMailboxPool(BaseMailbox):
             self.raise_if_cancelled()
             try:
                 payload, raw = self._request(entry)
-                link = _extract_verification_link(raw, keyword)
+                if not self._has_mail_content(payload, raw):
+                    seen.update(self._signatures(payload, raw))
+                    if self.poll_interval > 0:
+                        self._sleep_interruptibly(self.poll_interval)
+                    continue
+                link = _extract_verification_link(self._visible_text(raw), keyword)
                 link_signature = "link:" + hashlib.sha256(link.encode("utf-8")).hexdigest() if link else ""
                 if link and link_signature not in seen:
                     return link
