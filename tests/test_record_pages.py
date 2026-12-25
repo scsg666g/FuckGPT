@@ -4,12 +4,12 @@ import json
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import insert, inspect, text
+from sqlalchemy import event, insert, inspect, text
 from sqlmodel import Session, select
 
 from api import accounts, mailboxes, tasks
 from application.tasks import append_task_event
-from core import db, mailbox_store
+from core import api_mailbox, db, mailbox_store
 from core.mailbox_lifecycle import MailboxAllocationLifecycle
 
 
@@ -253,3 +253,118 @@ def test_full_history_delete_never_removes_unrelated_events(records, orphan):
     with Session(db.engine) as session:
         assert not session.exec(select(db.TaskModel)).all()
         assert session.exec(select(db.TaskEventModel.task_id)).all() == (["unrelated"] if orphan else [])
+
+
+@pytest.fixture()
+def configured_pool(records, monkeypatch, tmp_path):
+    monkeypatch.setattr(api_mailbox, "PROJECT_ROOT", tmp_path)
+    pool = tmp_path / "data" / "email.json"
+    pool.parent.mkdir()
+    with db.engine.begin() as conn:
+        conn.execute(insert(db.ProviderSettingModel.__table__), dict(
+            provider_type="mailbox", provider_key="api_mailbox",
+            config_json=json.dumps({"api_mailbox_pool_file": "data/email.json"}),
+        ))
+    return pool
+
+
+def test_purge_removes_matching_pool_lines_and_handles_write_failure(records, configured_pool, monkeypatch):
+    pool = configured_pool
+    pool.write_text(
+        "# keep this comment\n"
+        "box_3@example.org---token---https://icsms.top/pickup#email=box_3%40example.org\n"
+        "keep@example.org----https://mail.example/keep\n"
+        "unused@example.org----https://mail.example/unused\n",
+        encoding="utf8",
+    )
+    result = records.delete("/mailboxes/resources/mbr_3")
+    assert result.status_code == 200
+    assert "box_3@example.org" not in pool.read_text(encoding="utf8")
+    assert "keep@example.org" in pool.read_text(encoding="utf8")
+
+    # The JSON form removes one complete object and keeps other properties.
+    with db.engine.begin() as conn:
+        conn.execute(insert(db.MailboxResourceModel.__table__), dict(
+            id=5, provider_account_id=1, provider_name="api_mailbox",
+            resource_identifier="5", address="box_5@example.org", status="available",
+        ))
+    pool.write_text(json.dumps([
+        {"email": "box_5@example.org", "api_url": "https://mail.example/five"},
+        {"email": "keep@example.org", "api_url": "https://mail.example/keep"},
+    ], ensure_ascii=False), encoding="utf8")
+    result = records.delete("/mailboxes/resources/mbr_5")
+    assert result.status_code == 200
+    assert [item["email"] for item in json.loads(pool.read_text(encoding="utf8"))] == ["keep@example.org"]
+
+    # A pool file failure prevents the database resource deletion.
+    with db.engine.begin() as conn:
+        conn.execute(insert(db.MailboxResourceModel.__table__), dict(
+            id=6, provider_account_id=1, provider_name="api_mailbox",
+            resource_identifier="6", address="box_6@example.org", status="available",
+        ))
+    pool.write_text("box_6@example.org----https://mail.example/six\n", encoding="utf8")
+    monkeypatch.setattr(
+        mailbox_store.MailboxStore,
+        "_write_pool_file",
+        staticmethod(lambda *args: (_ for _ in ()).throw(OSError("pool write failed"))),
+    )
+    response = records.delete("/mailboxes/resources/mbr_6")
+    assert response.status_code == 409
+    assert records.get("/mailboxes/resources/mbr_6").status_code == 200
+
+
+def test_batch_purge_removes_exact_duplicates_and_legacy_rows_only(records, configured_pool):
+    mailbox_store.MAILBOX_ACCOUNTS_FILE.write_text(json.dumps([{"id": "old", "provider": "api_mailbox"}]))
+    mailbox_store.MAILBOX_ADDRESSES_FILE.write_text(json.dumps([
+        {"id": "legacy", "mailbox_account_id": "old", "address": "old@example.org"},
+    ]))
+    header = b"\xef\xbb\xbf# box_3@example.org\r\n"
+    keep = (b"otherbox_3@example.org----https://example.org/keep?value=box_3@example.org\r\n"
+            b"box_1@example.org----https://example.org/other-provider\n")
+    configured_pool.write_bytes(header + b" Box_3@EXAMPLE.ORG ----https://example.org/one\r\n" + keep +
+                                 b"old@example.org----https://example.org/old\n"
+                                 b"box_3@example.org----https://example.org/two")
+    response = records.post("/mailboxes/resources/batch-delete", json={"ids": ["mbr_1", "mbr_3", "legacy"]})
+    assert response.json()["deleted"] == 3
+    assert configured_pool.read_bytes() == header + keep
+
+
+def test_purge_restores_pool_if_commit_fails(records, configured_pool):
+    original = b"\xef\xbb\xbfbox_3@example.org----https://example.org/test\r\n"
+    configured_pool.write_bytes(original)
+
+    def fail_commit(connection):
+        assert configured_pool.read_bytes() == b"\xef\xbb\xbf"
+        raise OSError("simulated commit failure")
+
+    event.listen(db.engine, "commit", fail_commit)
+    try:
+        assert records.delete("/mailboxes/resources/mbr_3").status_code == 409
+    finally:
+        event.remove(db.engine, "commit", fail_commit)
+    assert configured_pool.read_bytes() == original
+    assert records.get("/mailboxes/resources/mbr_3").status_code == 200
+
+
+def test_protected_and_malformed_pool_are_preserved(records, configured_pool):
+    original = b'{"mailboxes": [{"email":"box_3@example.org"}], "keep": 42}'
+    configured_pool.write_bytes(original)
+    response = records.post("/mailboxes/resources/batch-delete", json={
+        "ids": ["mbr_3"], "versions": {"mbr_3": "stale"},
+    })
+    assert response.json()["protected_ids"] == ["mbr_3"]
+    assert configured_pool.read_bytes() == original
+    configured_pool.write_bytes(b'{"mailboxes": [')
+    assert records.delete("/mailboxes/resources/mbr_3").status_code == 409
+    assert configured_pool.read_bytes() == b'{"mailboxes": ['
+    configured_pool.write_bytes(original)
+    assert records.delete("/mailboxes/resources/mbr_3").status_code == 200
+    assert json.loads(configured_pool.read_bytes()) == {"mailboxes": [], "keep": 42}
+
+
+def test_last_pool_row_can_be_deleted_without_invalidating_inventory(records, configured_pool):
+    configured_pool.write_bytes(b"box_3@example.org----https://example.org/test\n")
+    assert records.delete("/mailboxes/resources/mbr_3").status_code == 200
+    assert configured_pool.read_bytes() == b""
+    result = records.get("/mailboxes/resources?page=1").json()
+    assert result["api_mailbox_pool"] == {"total": 0, "allocatable": 0}

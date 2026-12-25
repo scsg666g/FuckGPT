@@ -138,7 +138,7 @@ def delete_mailbox_resources(body: ResourceDeleteRequest):
     try:
         return _store().purge_resources(body.ids, body.versions)
     except (ValueError, OSError) as exc:
-        raise HTTPException(409, "邮箱资源 ID 或历史文件异常，删除已中止") from exc
+        raise HTTPException(409, "邮箱资源 ID、历史文件或邮箱池文件异常，删除已中止") from exc
 
 
 @router.delete("/resources/{address_id}")

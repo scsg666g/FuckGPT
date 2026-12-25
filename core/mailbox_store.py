@@ -7,6 +7,7 @@ from contextlib import ExitStack
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from core.base_mailbox import MailboxAccount, create_mailbox
@@ -243,6 +244,44 @@ class MailboxStore:
                 return next_item
         return None
 
+    @staticmethod
+    def _write_pool_file(path: Path, expected: bytes, replacement: bytes) -> None:
+        # Keep the temporary file on the same volume. Never overwrite a concurrent edit on rollback.
+        with NamedTemporaryFile(dir=path.parent, prefix=".email-", delete=False) as handle:
+            temp = Path(handle.name)
+        try:
+            temp.write_bytes(replacement)
+            if path.read_bytes() != expected:
+                raise OSError("邮箱池文件已变更")
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+    def _remove_pool_file_emails(self, session, emails: set[str], rollback: ExitStack) -> None:
+        if not emails:
+            return
+        from sqlmodel import select
+
+        from core.api_mailbox import MAX_POOL_FILE_SIZE, PROJECT_ROOT, without_pool_emails
+        from core.db import ProviderSettingModel
+
+        # Use the caller's transaction and read only the configuration, never the inline credentials.
+        raw = session.exec(select(ProviderSettingModel.config_json).where(
+            ProviderSettingModel.provider_type == "mailbox", ProviderSettingModel.provider_key == "api_mailbox"
+        )).first()
+        filename = _text(json.loads(raw or "{}").get("api_mailbox_pool_file"))
+        if not filename:
+            return
+        path = (PROJECT_ROOT / Path(filename).expanduser()).resolve()
+        if path.suffix.lower() != ".json" or path.stat().st_size > MAX_POOL_FILE_SIZE:
+            raise ValueError("邮箱池配置文件无效")
+        before = path.read_bytes()
+        after = without_pool_emails(before, emails)
+        if after == before:
+            return
+        self._write_pool_file(path, before, after)
+        rollback.callback(self._write_pool_file, path, after, before)
+
     def purge_resources(self, ids: list[str], versions: dict[str, str]) -> dict:
         from sqlmodel import Session
 
@@ -268,6 +307,10 @@ class MailboxStore:
                 )
                 if MAILBOX_ADDRESSES_FILE.exists():
                     self._purge_legacy(requested, versions, addresses, removed, protected, rollback)
+                self._remove_pool_file_emails(
+                    session, {address for provider, address in addresses if provider == "api_mailbox" and address},
+                    rollback,
+                )
             rollback.pop_all()
         return {"deleted": len(removed), "protected_ids": sorted(protected),
                 "missing": len(requested - removed - protected)}
@@ -285,6 +328,7 @@ class MailboxStore:
         links = read(ACCOUNT_MAILBOX_LINKS_FILE)
         discarded = set()
         parents = set()
+        legacy_emails = set()
         for item in self._legacy_resources(accounts, rows, links):
             key = item["id"]
             # A migrated JSON duplicate must not reappear after its SQLite row is deleted.
@@ -299,6 +343,9 @@ class MailboxStore:
                 continue
             discarded.add(key)
             parents.add(item["mailbox_account_id"])
+            if _text(item.get("provider")).lower() == "api_mailbox":
+                legacy_emails.add(("api_mailbox", _text(item["address"]).lower()))
+        addresses.update(legacy_emails)
         if not discarded:
             return
         kept = [row for row in rows if row.get("id") not in discarded]

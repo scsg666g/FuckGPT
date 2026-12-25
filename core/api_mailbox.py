@@ -211,6 +211,47 @@ def parse_api_mailbox_json(payload: object) -> list[ApiMailboxEntry]:
     return entries
 
 
+def without_pool_emails(content: bytes, emails: set[str]) -> bytes:
+    """Drop all exact address matches. Preserve untouched lines, comments, BOM and newlines."""
+    text = content.decode("utf-8-sig")
+    if not text.strip():
+        return content
+
+    def matches(item: object) -> bool:
+        if isinstance(item, dict):
+            address = _required_json_text(item, ("email", "mailbox"))
+        elif isinstance(item, str):
+            line = item.strip().lstrip("\ufeff")
+            if not line or line.startswith(("#", "//")):
+                return False
+            address = line.partition("---")[0].strip()
+        else:
+            raise ValueError("邮箱池条目类型错误")
+        return address.lower() in emails
+
+    if text.lstrip().startswith(("[", "{")):
+        payload = json.loads(text)
+        if isinstance(payload, list):
+            items = payload
+        elif isinstance(payload.get("mailboxes"), list):
+            items = payload["mailboxes"]
+        elif "email" in payload and "mailboxes" not in payload:
+            items = [payload]
+            payload = items
+        else:
+            raise ValueError("邮箱池 JSON 格式错误")
+        kept = [item for item in items if not matches(item)]
+        if len(kept) == len(items):
+            return content
+        items[:] = kept
+        newline = "\r\n" if "\r\n" in text else "\n"
+        updated = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").replace("\n", newline)
+    else:
+        updated = "".join(line for line in text.splitlines(keepends=True) if not matches(line))
+    encoding = "utf-8-sig" if content.startswith(b"\xef\xbb\xbf") else "utf-8"
+    return updated.encode(encoding)
+
+
 def _deduplicate_entries(entries: list[ApiMailboxEntry]) -> list[ApiMailboxEntry]:
     result: list[ApiMailboxEntry] = []
     seen: set[str] = set()
@@ -282,7 +323,7 @@ class ApiMailboxPool(BaseMailbox):
         except OSError as exc:
             raise RuntimeError(f"读取 API 邮箱池 JSON 文件失败: {path}: {exc}") from exc
         if not text.strip():
-            raise RuntimeError(f"API 邮箱池 JSON 文件为空: {path}")
+            return []
         try:
             payload = json.loads(text)
         except json.JSONDecodeError as json_exc:
@@ -300,8 +341,6 @@ class ApiMailboxPool(BaseMailbox):
                     f"API 邮箱池文件既不是有效 JSON，也不是逐行邮箱配置: {path}；"
                     f"JSON 第 {json_exc.lineno} 行第 {json_exc.colno} 列；文本格式错误: {text_exc}"
                 ) from text_exc
-            if not entries:
-                raise RuntimeError(f"API 邮箱池 JSON 文件为空: {path}")
             return entries
         try:
             return parse_api_mailbox_json(payload)

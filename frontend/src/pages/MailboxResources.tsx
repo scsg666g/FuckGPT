@@ -838,7 +838,7 @@ export default function MailboxResources() {
   const permanentlyDelete = async (items: MailboxResource[]) => {
     if (selectionDisabled || !items.length) return;
     const target = items.length === 1 ? items[0].address : `选中的 ${items.length} 条邮箱资源`;
-    if (!confirm(`永久删除 ${target}？\n\n将同时删除本地绑定和分配历史，无法撤销。不会删除 ChatGPT 账号或修改外部邮箱池。池内地址可能再次可分配。正在使用的邮箱会跳过。`)) return;
+    if (!confirm(`永久删除 ${target}？\n\n将同时删除本地绑定和分配历史，无法撤销。API 邮箱会同步从配置的邮箱池文件中整行删除。不会删除 ChatGPT 账号或修改手动填写的邮箱列表。正在使用的邮箱会跳过。`)) return;
     setBulkAction("purge");
     setError("");
     setNotice("");
@@ -857,7 +857,7 @@ export default function MailboxResources() {
       setNotice(`已永久删除 ${result.deleted} 条，正在使用或已变更跳过 ${result.protected_ids.length} 条，已不存在 ${result.missing} 条。`);
       await load();
     } catch {
-      setError("未确认删除结果，请刷新列表并核对记录。");
+      setError("未确认删除结果，请检查邮箱池文件并刷新列表核对记录。");
     } finally {
       setBulkAction("");
     }
