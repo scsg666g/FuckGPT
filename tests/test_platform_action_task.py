@@ -211,6 +211,143 @@ def test_relogin_batch_concurrency_is_capped():
     assert tasks_module._relogin_batch_concurrency(5, 2) == 2
 
 
+def test_register_task_replenishes_failed_slot_until_target_success(monkeypatch):
+    attempts = {"count": 0}
+    saved = []
+
+    class FakePlatform:
+        def register(self, email=None, password=None):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise RuntimeError("首次注册失败")
+            return Account(
+                platform="chatgpt",
+                email=f"user{attempts['count']}@example.com",
+                password="Secret123!",
+                extra={"access_token": "access-token"},
+            )
+
+    def fake_save(account, **kwargs):
+        saved.append(account.email)
+        return type("SavedAccount", (), {"id": len(saved)})()
+
+    monkeypatch.setattr(tasks_module, "get", lambda platform_name: object)
+    monkeypatch.setattr(
+        tasks_module,
+        "_build_platform_instance",
+        lambda *args, **kwargs: FakePlatform(),
+    )
+    monkeypatch.setattr(tasks_module, "save_account", fake_save)
+    monkeypatch.setattr("core.base_mailbox.create_mailbox", lambda *args, **kwargs: object())
+
+    logger = _FakeLogger()
+    tasks_module._execute_register_task(
+        {
+            "platform": "chatgpt",
+            "count": 2,
+            "concurrency": 1,
+            "extra": {"identity_provider": "oauth_browser"},
+        },
+        logger,
+    )
+
+    assert logger.finished == (tasks_module.TASK_STATUS_SUCCEEDED, "")
+    assert logger.result_data["success"] == 2
+    assert logger.result_data["fail"] == 1
+    assert len(logger.result_data["account_ids"]) == 2
+    assert attempts["count"] == 3
+    assert any("补发第 1 个注册任务" in str(event[1]) for event in logger.events)
+
+
+def test_mailbox_registration_replenishes_until_two_successes(monkeypatch):
+    calls = {"n": 0}
+
+    class FakeIdentity:
+        email = "pending@example.com"
+        metadata = {"mailbox_allocation_id": "mba_pending"}
+
+    class FakePlatform:
+        _last_identity = FakeIdentity()
+
+        def register(self, email=None, password=None):
+            calls["n"] += 1
+            if calls["n"] <= 4:
+                raise RuntimeError("邮箱验证失败")
+            return Account(
+                platform="chatgpt",
+                email=f"ok{calls['n']}@example.com",
+                password="Secret123!",
+                extra={"access_token": "access-token"},
+            )
+
+    monkeypatch.setattr(tasks_module, "get", lambda platform_name: object)
+    monkeypatch.setattr(
+        tasks_module,
+        "_build_platform_instance",
+        lambda *args, **kwargs: FakePlatform(),
+    )
+    monkeypatch.setattr(
+        tasks_module,
+        "save_account",
+        lambda account, **kwargs: type("SavedAccount", (), {"id": 1})(),
+    )
+    monkeypatch.setattr("core.base_mailbox.create_mailbox", lambda *args, **kwargs: object())
+    monkeypatch.setattr(
+        "core.mailbox_lifecycle.MailboxAllocationLifecycle.release",
+        lambda self, allocation_id, *, outcome, reason="", **kwargs: True,
+    )
+    monkeypatch.setattr(
+        "core.mailbox_lifecycle.MailboxAllocationLifecycle.next_retry_delay",
+        lambda self, *, provider_name: 1.0,
+    )
+
+    logger = _FakeLogger()
+    tasks_module._execute_register_task(
+        {
+            "platform": "chatgpt",
+            "count": 2,
+            "concurrency": 1,
+            "extra": {"identity_provider": "mailbox", "mail_provider": "api_mailbox"},
+        },
+        logger,
+    )
+
+    assert logger.finished == (tasks_module.TASK_STATUS_SUCCEEDED, "")
+    assert logger.result_data["success"] == 2
+    assert logger.result_data["fail"] == 1
+    assert any("邮箱 pending@example.com 本次失败" in str(event[1]) for event in logger.events)
+
+
+def test_register_task_fails_when_target_success_not_reached(monkeypatch):
+    class FakePlatform:
+        def register(self, email=None, password=None):
+            raise RuntimeError("没有可用邮箱")
+
+    monkeypatch.setattr(tasks_module, "get", lambda platform_name: object)
+    monkeypatch.setattr(
+        tasks_module,
+        "_build_platform_instance",
+        lambda *args, **kwargs: FakePlatform(),
+    )
+    monkeypatch.setattr("core.base_mailbox.create_mailbox", lambda *args, **kwargs: object())
+
+    logger = _FakeLogger()
+    tasks_module._execute_register_task(
+        {
+            "platform": "chatgpt",
+            "count": 2,
+            "concurrency": 2,
+            "extra": {"identity_provider": "mailbox"},
+        },
+        logger,
+    )
+
+    assert logger.finished[0] == tasks_module.TASK_STATUS_FAILED
+    assert "没有可用邮箱" in logger.finished[1]
+    assert logger.result_data["success"] == 0
+    assert logger.result_data["fail"] == 2
+
+
 def test_register_task_enables_hotmail007_prefetch(monkeypatch):
     events = []
 

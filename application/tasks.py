@@ -1737,6 +1737,8 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
         return
 
     shared_mailbox = None
+    identity_provider = "mailbox"
+    fixed_mailbox_address_id = ""
     try:
         from core.base_identity import normalize_identity_provider
         from core.base_mailbox import create_mailbox
@@ -1801,6 +1803,50 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
         logger.finish(TASK_STATUS_FAILED, error=f"邮箱初始化失败: {exc}")
         return
 
+    from core.mailbox_retry_settings import get_mailbox_retry_settings
+
+    retry_limit = get_mailbox_retry_settings().retry_limit
+    max_failed_workers = max(int(retry_limit), 1)
+
+    def _replacement_mailbox_available() -> bool:
+        """Whether another worker attempt could still obtain a mailbox."""
+        if fixed_mailbox_address_id:
+            return False
+        if identity_provider != "mailbox":
+            return True
+        provider_names: list[str] = []
+        current_provider = str(extra.get("mail_provider") or "").strip()
+        if current_provider:
+            provider_names.append(current_provider)
+        try:
+            from infrastructure.provider_settings_repository import ProviderSettingsRepository
+
+            for item in ProviderSettingsRepository().list_enabled("mailbox"):
+                key = str(getattr(item, "provider_key", "") or "").strip()
+                if key and key not in provider_names:
+                    provider_names.append(key)
+        except Exception:
+            pass
+        if not provider_names:
+            return False
+        peek_email = getattr(shared_mailbox, "peek_email", None)
+        if callable(peek_email):
+            try:
+                if str(peek_email() or "").strip():
+                    return True
+            except Exception:
+                pass
+        from core.mailbox_lifecycle import MailboxAllocationLifecycle
+
+        lifecycle = MailboxAllocationLifecycle()
+        for name in provider_names:
+            try:
+                if lifecycle.next_retry_delay(provider_name=name) is not None:
+                    return True
+            except Exception:
+                continue
+        return False
+
     def _do_one(index: int) -> dict[str, Any] | str:
         if logger.is_cancel_requested():
             return "__cancel_requested__"
@@ -1814,18 +1860,16 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
         failure_reason = ""
         existing_account_failure = False
         try:
-            logger.log(f"开始注册第 {index + 1}/{count} 个账号")
+            if index < count:
+                logger.log(f"开始注册第 {index + 1}/{count} 个账号")
+            else:
+                logger.log(f"补发第 {index + 1 - count} 个注册任务（目标成功 {count} 个）")
             from core.mailbox_lifecycle import (
                 ALLOCATION_CANCELLED,
                 ALLOCATION_CODE_TIMEOUT,
                 ALLOCATION_FAILED,
                 MailboxAllocationLifecycle,
             )
-            from core.mailbox_retry_settings import get_mailbox_retry_settings
-
-            retry_settings = get_mailbox_retry_settings()
-            retry_limit = retry_settings.retry_limit
-            cooldown_seconds = retry_settings.cooldown_seconds
             provider_name = str(extra.get("mail_provider") or "").strip()
             lifecycle = MailboxAllocationLifecycle()
             attempts = proxy_policy.replace_max_attempts if platform_proxy_mode == PROXY_MODE_PROXY_SERVICE else 1
@@ -1844,6 +1888,8 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                 platform = None
                 round_failure = ""
                 round_existing = False
+                round_identity = None
+                round_count_failure = True
                 released_allocation = ""
                 proxy_attempt = 1
                 while proxy_attempt <= attempts:
@@ -1880,12 +1926,14 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                         break
                     except Exception as exc:
                         round_failure = str(exc)
+                        round_identity = getattr(platform, "_last_identity", None)
                         round_existing = bool(getattr(exc, "preserve_mailbox", False))
                         retryable_network = (
                             platform_proxy_mode == PROXY_MODE_PROXY_SERVICE
                             and proxy_attempt < attempts
                             and is_retryable_network_error(exc)
                         )
+                        round_count_failure = not retryable_network
                         platform_allocation = MailboxAllocationLifecycle.allocation_id_from_platform(platform)
                         if platform_allocation:
                             released_allocation = platform_allocation
@@ -1934,7 +1982,7 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                     break
                 failure_reason = round_failure
                 existing_account_failure = round_existing
-                identity = getattr(platform, "_last_identity", None)
+                identity = round_identity or getattr(platform, "_last_identity", None)
                 mailbox_key = (
                     str(getattr(identity, "email", "") or "").strip().lower()
                     if identity is not None
@@ -1944,7 +1992,7 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                     proxy_lease.release()
                     proxy_lease = None
                 platform = None
-                if released_allocation and not round_existing and mailbox_key:
+                if released_allocation and not round_existing and mailbox_key and round_count_failure:
                     if mailbox_key in exhausted_mailboxes:
                         raise RuntimeError(failure_reason or "邮箱重试次数已达上限")
                     failures = mailbox_failures.get(mailbox_key, 0) + 1
@@ -2112,16 +2160,31 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
     success = 0
     errors: list[str] = []
     registered_accounts: list[dict[str, Any]] = []
-    completed = 0
+    failed_workers = 0
     pool: ThreadPoolExecutor | None = None
     cancel_pool = False
     try:
         pool = ThreadPoolExecutor(max_workers=concurrency)
         pending = set()
         next_index = 0
-        while next_index < count and len(pending) < concurrency and not logger.is_cancel_requested():
-            pending.add(pool.submit(_do_one, next_index))
-            next_index += 1
+
+        def _can_dispatch() -> bool:
+            return (
+                success + len(pending) < count
+                and len(pending) < concurrency
+                and failed_workers < max_failed_workers
+                and not logger.is_cancel_requested()
+            )
+
+        def _fill_workers(*, check_mailbox: bool = False) -> None:
+            nonlocal next_index
+            while _can_dispatch():
+                if check_mailbox and failed_workers > 0 and not _replacement_mailbox_available():
+                    return
+                pending.add(pool.submit(_do_one, next_index))
+                next_index += 1
+
+        _fill_workers()
         while pending:
             if logger.is_cancel_requested():
                 cancel_pool = True
@@ -2136,22 +2199,20 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                 if future.cancelled():
                     continue
                 result = future.result()
-                completed += 1
                 if isinstance(result, dict):
                     success += 1
                     registered_accounts.append(result)
                 elif result != "__cancel_requested__":
+                    failed_workers += 1
                     errors.append(str(result))
-                logger.set_progress(completed, count)
+                logger.set_progress(success, count)
                 if logger.is_cancel_requested():
                     cancel_pool = True
                     for item in pending:
                         item.cancel()
                     logger.finish(TASK_STATUS_CANCELLED, error="任务已取消")
                     return
-            while next_index < count and len(pending) < concurrency and not logger.is_cancel_requested():
-                pending.add(pool.submit(_do_one, next_index))
-                next_index += 1
+            _fill_workers(check_mailbox=True)
     except Exception as exc:
         logger.log(f"致命错误: {exc}", level="error")
         logger.finish(TASK_STATUS_FAILED, error=str(exc))
@@ -2177,8 +2238,12 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
     if logger.is_cancel_requested():
         logger.finish(TASK_STATUS_CANCELLED, error="任务已取消")
         return
-    final_status = TASK_STATUS_FAILED if errors and success == 0 else TASK_STATUS_SUCCEEDED
-    logger.finish(final_status, error=errors[0] if final_status == TASK_STATUS_FAILED else "")
+    if success < count:
+        error = errors[0] if errors else f"未达到目标注册数量: 成功 {success}/{count} 个"
+        logger.log(f"未达到目标注册数量: 成功 {success}/{count} 个", level="warning")
+        logger.finish(TASK_STATUS_FAILED, error=error)
+        return
+    logger.finish(TASK_STATUS_SUCCEEDED)
 
 
 def _execute_platform_action_task(payload: dict[str, Any], logger: TaskLogger) -> None:

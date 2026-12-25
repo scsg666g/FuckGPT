@@ -195,6 +195,7 @@ class Hotmail007Mailbox(BaseMailbox):
         self._prefetch_reserved = 0
         self._prefetch_delivered = 0
         self._prefetch_queue_max = 0
+        self._prefetch_concurrency = 0
         self._prefetch_stop = False
         self._prefetch_active = 0
         self._prefetch_errors: list[str] = []
@@ -239,6 +240,7 @@ class Hotmail007Mailbox(BaseMailbox):
             self._prefetch_reserved = 0
             self._prefetch_delivered = 0
             self._prefetch_queue_max = queue_limit
+            self._prefetch_concurrency = worker_count
             self._prefetch_stop = False
             self._prefetch_active = 0
             self._prefetch_errors = []
@@ -246,14 +248,25 @@ class Hotmail007Mailbox(BaseMailbox):
             self._log(
                 f"Hotmail007 预取已启用：需求 {total} 个，买号并发 {worker_count}，队列上限 {queue_limit}"
             )
-            for index in range(worker_count):
-                thread = threading.Thread(
-                    target=self._prefetch_worker,
-                    name=f"hotmail007-prefetch-{index + 1}",
-                    daemon=True,
-                )
-                self._prefetch_threads.append(thread)
-                thread.start()
+            self._ensure_prefetch_workers_locked()
+
+    def _ensure_prefetch_workers_locked(self) -> None:
+        self._prefetch_threads = [
+            thread for thread in self._prefetch_threads if thread.is_alive()
+        ]
+        if self._prefetch_total <= 0:
+            desired = 0
+        else:
+            remaining = max(self._prefetch_total - self._prefetch_delivered, 1)
+            desired = min(max(self._prefetch_concurrency, 1), remaining)
+        while len(self._prefetch_threads) < desired:
+            thread = threading.Thread(
+                target=self._prefetch_worker,
+                name=f"hotmail007-prefetch-{len(self._prefetch_threads) + 1}",
+                daemon=True,
+            )
+            self._prefetch_threads.append(thread)
+            thread.start()
 
     def shutdown_prefetch(self) -> None:
         with self._condition:
@@ -393,19 +406,18 @@ class Hotmail007Mailbox(BaseMailbox):
             with self._condition:
                 while (
                     not self._prefetch_stop
-                    and self._prefetch_queue_max > 0
-                    and self._prefetch_available_slots_locked() <= 0
+                    and not self.is_cancel_requested()
+                    and (
+                        self._prefetch_total - self._prefetch_reserved <= 0
+                        or self._prefetch_available_slots_locked() <= 0
+                    )
                 ):
                     self._condition.wait(timeout=1)
-                if self._prefetch_stop:
-                    return
-                if self.is_cancel_requested():
+                if self._prefetch_stop or self.is_cancel_requested():
                     return
                 remaining = self._prefetch_total - self._prefetch_reserved
-                if remaining <= 0:
-                    return
                 available_slots = self._prefetch_available_slots_locked()
-                if available_slots <= 0:
+                if remaining <= 0 or available_slots <= 0:
                     continue
                 quantity = min(self.buy_quantity, remaining, available_slots)
                 self._prefetch_reserved += quantity
@@ -442,10 +454,18 @@ class Hotmail007Mailbox(BaseMailbox):
             if self._prefetch_enabled:
                 while not self._cache:
                     self.raise_if_cancelled()
-                    if self._prefetch_delivered >= self._prefetch_total:
-                        raise RuntimeError("Hotmail007 预取邮箱已分配完毕")
+                    if self._prefetch_stop:
+                        raise RuntimeError("Hotmail007 预取已停止")
                     if self._prefetch_active == 0 and self._prefetch_errors:
                         raise RuntimeError(f"Hotmail007 预取失败: {self._prefetch_errors[-1]}")
+                    if (
+                        self._prefetch_delivered >= self._prefetch_total
+                        and self._prefetch_inflight_locked() <= 0
+                    ):
+                        # 预取的邮箱已被消耗（例如该次注册失败），为当前等待者补购。
+                        self._prefetch_total += 1
+                    self._ensure_prefetch_workers_locked()
+                    self._condition.notify_all()
                     self._condition.wait(timeout=1)
                 entry = self._cache.pop(0)
                 self._prefetch_delivered += 1

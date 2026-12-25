@@ -194,6 +194,45 @@ def test_hotmail007_prefetch_buys_with_bounded_parallelism():
     assert any("预取入队" in item for item in logs)
 
 
+def test_hotmail007_prefetch_buys_replacement_after_consumed_emails():
+    session = FakeSession(
+        [
+            {
+                "code": 0,
+                "success": True,
+                "message": "success",
+                "data": {"accounts": ["first@outlook.com:p:r:c"]},
+            },
+            {
+                "code": 0,
+                "success": True,
+                "message": "success",
+                "data": {"accounts": ["second@outlook.com:p:r:c"]},
+            },
+            {
+                "code": 0,
+                "success": True,
+                "message": "success",
+                "data": {"accounts": ["third@outlook.com:p:r:c"]},
+            },
+        ]
+    )
+    mailbox = Hotmail007Mailbox(
+        client_key="client-key",
+        product_id="11",
+        buy_quantity=1,
+        session=session,
+    )
+
+    mailbox.configure_prefetch(total_needed=2, buy_concurrency=1, queue_max=2)
+    emails = [mailbox.get_email().email for _ in range(3)]
+    mailbox.shutdown_prefetch()
+
+    assert emails == ["first@outlook.com", "second@outlook.com", "third@outlook.com"]
+    assert len(session.calls) == 3
+    assert all(call[1]["params"]["quantity"] == 1 for call in session.calls)
+
+
 def test_hotmail007_buy_loop_stops_when_cancelled():
     calls = {"count": 0}
 
