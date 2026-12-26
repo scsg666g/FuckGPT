@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime, timezone
+import base64
 import json
 import re
 from typing import Any
@@ -320,6 +321,125 @@ def _normalize_plan_state(value: Any) -> str:
     ):
         return "subscribed"
     return raw
+
+
+def _profile_plan_type(profile: Any) -> str:
+    data = _safe_dict(profile)
+    for key in (
+        "planType",
+        "plan_type",
+        "plan",
+        "plan_name",
+        "membership_type",
+        "individual_membership_type",
+        "subscription_status",
+    ):
+        value = _text(data.get(key))
+        if value:
+            return value
+    return ""
+
+
+def _jwt_plan_claim(token: Any) -> str:
+    raw = str(token or "").strip()
+    if raw.count(".") < 2:
+        return ""
+    try:
+        payload = raw.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        decoded = json.loads(base64.urlsafe_b64decode(payload).decode("utf-8"))
+    except Exception:
+        return ""
+    auth = decoded.get("https://api.openai.com/auth")
+    if isinstance(auth, dict):
+        return _text(auth.get("chatgpt_plan_type") or auth.get("plan_type"))
+    return ""
+
+
+def backfill_plan_metadata(session: Session, models: list[AccountModel]) -> int:
+    """Fill missing plan metadata from stored profile/access-token claims."""
+    candidates = [
+        model
+        for model in (models or [])
+        if model is not None and int(model.id or 0) > 0 and model.platform == "chatgpt"
+    ]
+    if not candidates:
+        return 0
+    account_ids = [int(model.id or 0) for model in candidates]
+    subscriptions = {
+        int(row.account_id): row
+        for row in session.exec(
+            select(AccountSubscriptionModel).where(AccountSubscriptionModel.account_id.in_(account_ids))
+        ).all()
+    }
+    changed = 0
+    for model in candidates:
+        account_id = int(model.id or 0)
+        subscription = subscriptions.get(account_id)
+        if (
+            subscription is not None
+            and _text(subscription.plan_type)
+            and _text(subscription.plan_state)
+            and _text(subscription.plan_state) != "unknown"
+        ):
+            continue
+        plan_raw = ""
+        source = ""
+        security = session.get(AccountSecurityProfileModel, account_id)
+        if security is not None:
+            security_raw = _safe_dict(security.get_raw())
+            plan_raw = _profile_plan_type(security_raw.get("profile"))
+            if plan_raw:
+                source = "profile"
+        if not plan_raw:
+            credential = session.exec(
+                select(AccountAuthCredentialModel)
+                .where(AccountAuthCredentialModel.account_id == account_id)
+                .where(AccountAuthCredentialModel.scope == "platform")
+                .where(AccountAuthCredentialModel.key.in_(["access_token", "accessToken"]))
+                .order_by(AccountAuthCredentialModel.id.desc())
+            ).first()
+            if credential is not None:
+                plan_raw = _jwt_plan_claim(getattr(credential, "value", ""))
+                if plan_raw:
+                    source = "access_token"
+        if not plan_raw:
+            continue
+        canonical = _canonical_plan_type(model.platform, plan_raw)
+        state = _normalize_plan_state(canonical)
+        if not canonical or not state:
+            continue
+        summary = {
+            "plan_type": canonical,
+            "plan_state": state,
+            "subscription_source": source,
+        }
+        existing_status = session.get(AccountStatusModel, account_id)
+        lifecycle = _text(existing_status.lifecycle_status if existing_status else "") or "registered"
+        try:
+            updated_subscription = _upsert_subscription(
+                session,
+                account_id=account_id,
+                platform=model.platform,
+                lifecycle_status=lifecycle,
+                summary=summary,
+                usage_raw=None,
+            )
+            if updated_subscription is not None:
+                session.add(updated_subscription)
+            _upsert_status(
+                session,
+                account_id=account_id,
+                lifecycle_status=None,
+                summary=summary,
+                subscription=updated_subscription or session.get(AccountSubscriptionModel, account_id),
+            )
+            changed += 1
+        except Exception:
+            continue
+    if changed:
+        session.flush()
+    return changed
 
 
 def _canonical_plan_type(platform: str, value: Any) -> str:
@@ -1319,6 +1439,16 @@ def _synthesize_overview(graph: dict[str, Any]) -> dict[str, Any]:
         security_raw = _safe_dict(security.get("raw"))
         if isinstance(security_raw.get("profile"), dict):
             overview["profile"] = _sanitize_phone_data(security_raw["profile"])
+            if overview["plan_state"] == "unknown" or not overview["plan_type"]:
+                profile_plan = _profile_plan_type(security_raw.get("profile"))
+                if profile_plan:
+                    canonical = _canonical_plan_type("", profile_plan)
+                    state = _normalize_plan_state(canonical)
+                    if canonical and state:
+                        overview["plan_type"] = canonical
+                        overview["plan"] = canonical
+                        overview["plan_name"] = canonical
+                        overview["plan_state"] = state
         for key in (
             "registration_auth_mode",
             "account_source",
@@ -1443,6 +1573,12 @@ def load_account_graphs(
         graph["validity_status"] = _text(status.get("validity_status")) or "unknown"
         graph["plan_state"] = _text(subscription.get("plan_state")) or "unknown"
         graph["plan_name"] = _text(subscription.get("plan_type"))
+        if graph["plan_state"] == "unknown" or not graph["plan_name"]:
+            security_raw = _safe_dict(_safe_dict(graph.get("security")).get("raw"))
+            profile_plan = _profile_plan_type(security_raw.get("profile"))
+            if profile_plan:
+                graph["plan_name"] = _canonical_plan_type("", profile_plan)
+                graph["plan_state"] = _normalize_plan_state(graph["plan_name"]) or graph["plan_state"]
         graph["display_status"] = _text(status.get("display_status")) or graph["lifecycle_status"]
         graph["verification_mailbox"] = canonical_mailboxes.get(account_id) or next(
             (
@@ -1527,11 +1663,17 @@ def sync_platform_account_graph(session: Session, model: AccountModel, account: 
     profile = _safe_dict(summary.get("profile"))
     if profile.get("email") and not summary.get("remote_email"):
         summary["remote_email"] = profile.get("email")
-    if profile.get("plan_type") and not any(
+    if not any(
         summary.get(key) not in (None, "")
         for key in ("plan_type", "plan", "plan_name", "membership_type")
     ):
-        summary["plan_type"] = profile.get("plan_type")
+        profile_plan = _profile_plan_type(profile)
+        token_plan = "" if profile_plan else _jwt_plan_claim(extra.get("access_token"))
+        fallback_plan = profile_plan or token_plan
+        if fallback_plan:
+            summary["plan_type"] = fallback_plan
+            if not summary.get("subscription_source"):
+                summary["subscription_source"] = "profile" if profile_plan else "access_token"
 
     status_value = getattr(getattr(account, "status", None), "value", getattr(account, "status", ""))
     lifecycle_status = _text(status_value) or None
@@ -1892,7 +2034,10 @@ def compute_account_stats(graphs: list[dict[str, Any]], platforms: list[str]) ->
     for graph in graphs:
         by_lifecycle_status[_text(graph.get("lifecycle_status") or "registered")] += 1
         by_plan_state[_text(graph.get("plan_state") or "unknown")] += 1
-        by_validity_status[_text(graph.get("validity_status") or "unknown")] += 1
+        validity_status = _text(graph.get("validity_status") or "unknown")
+        if validity_status == "unknown" and not graph.get("checked_at"):
+            validity_status = "unchecked"
+        by_validity_status[validity_status] += 1
         by_display_status[_text(graph.get("display_status") or "registered")] += 1
     return {
         "by_platform": dict(by_platform),

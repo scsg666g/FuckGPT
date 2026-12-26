@@ -1635,3 +1635,31 @@ def test_reset_password_batch_endpoint_creates_action_task(client, monkeypatch):
     assert captured["account_ids"] == [account_id]
     assert captured["concurrency"] == 2
     assert captured["params"]["platform_proxy_mode"] == "manual"
+
+
+def test_dashboard_plan_and_validity_stats_use_stored_plan_claims(client):
+    profile_id = _create_account(email="profile-plan@test.com", extra={"profile": {"planType": "free"}})
+    legacy_id = _create_account(email="legacy-plan@test.com")
+    token = _make_jwt({"https://api.openai.com/auth": {"chatgpt_plan_type": "free"}})
+    with Session(engine) as session:
+        session.add(
+            AccountAuthCredentialModel(
+                account_id=legacy_id,
+                scope="platform",
+                provider_name="chatgpt",
+                credential_type="token",
+                key="access_token",
+                value=token,
+                is_primary=True,
+            )
+        )
+        session.commit()
+
+    profile_item = client.get(f"/api/accounts/{profile_id}").json()
+    assert profile_item["plan_state"] == "free"
+    legacy_item = client.get(f"/api/accounts/{legacy_id}").json()
+    assert legacy_item["plan_state"] == "free"
+    stats = client.get("/api/accounts/stats").json()
+    assert stats["by_plan_state"].get("free", 0) >= 2
+    assert stats["by_validity_status"].get("unchecked", 0) >= 2
+    assert "unknown" not in stats["by_validity_status"]

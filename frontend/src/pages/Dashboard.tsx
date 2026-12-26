@@ -40,6 +40,7 @@ const STATUS_VARIANT: Record<string, BadgeProps['variant']> = {
   eligible: 'secondary',
   unknown: 'secondary',
   valid: 'success',
+  unchecked: 'secondary',
 }
 
 export default function Dashboard() {
@@ -83,7 +84,14 @@ export default function Dashboard() {
     { label: t('dashboard.totalAccounts'), value: stats?.total ?? '-', icon: Users, color: 'text-[var(--text-accent)]' },
     { label: t('dashboard.trial'), value: stats?.by_plan_state?.trial ?? 0, icon: Clock, color: 'text-amber-400' },
     { label: t('dashboard.subscribed'), value: stats?.by_plan_state?.subscribed ?? 0, icon: CheckCircle, color: 'text-emerald-400' },
-    { label: t('dashboard.invalid'), value: (stats?.by_display_status?.expired ?? 0) + (stats?.by_validity_status?.invalid ?? 0), icon: XCircle, color: 'text-red-400' },
+    {
+      label: t('dashboard.invalid'),
+      value: (stats?.by_display_status?.expired ?? 0)
+        + (stats?.by_display_status?.invalid ?? 0)
+        + (stats?.by_display_status?.deactivated ?? 0),
+      icon: XCircle,
+      color: 'text-red-400',
+    },
   ]
   const platformEntries = Object.entries(stats?.by_platform || {}).sort((a, b) => b[1] - a[1])
   const totalCount = Math.max(Number(stats?.total || 0), 0)

@@ -1256,21 +1256,34 @@ function RefreshCreditsOptionsModal({
   targetCount,
   scopeLabel,
   platformLabel,
-  proxyLabel,
   concurrency,
+  initialProxyMode,
+  initialProxyValue,
+  frontProxyUrl,
   onClose,
   onSubmit,
 }: {
   targetCount: number
   scopeLabel: string
   platformLabel: string
-  proxyLabel: string
   concurrency: number
+  initialProxyMode: string
+  initialProxyValue: string
+  frontProxyUrl: string
   onClose: () => void
-  onSubmit: (options: { reloginInvalid: boolean; reloginAll: boolean }) => void
+  onSubmit: (options: { reloginInvalid: boolean; reloginAll: boolean; proxyMode: string; proxyValue: string }) => void
 }) {
   const [reloginInvalid, setReloginInvalid] = useState(false)
   const [reloginAll, setReloginAll] = useState(false)
+  const [proxyMode, setProxyMode] = useState(initialProxyMode || 'direct')
+  const [proxyValue, setProxyValue] = useState(initialProxyValue || '')
+  const effectiveProxyLabel = proxyMode === 'manual'
+    ? `手动代理 ${proxyValue.trim() || '未填写'}`
+    : proxyMode === 'proxy_service'
+      ? '代理服务'
+      : proxyMode === 'front_proxy'
+        ? '前置代理（系统设置）'
+        : '直连'
 
   return (
     <div className="dialog-backdrop" onClick={onClose}>
@@ -1307,7 +1320,7 @@ function RefreshCreditsOptionsModal({
             </div>
             <div className="sm:col-span-2">
               <div className="text-xs text-[var(--text-muted)]">代理</div>
-              <div className="mt-1 break-all font-medium text-[var(--text-primary)]">{proxyLabel}</div>
+              <div className="mt-1 break-all font-medium text-[var(--text-primary)]">{effectiveProxyLabel}</div>
             </div>
           </div>
           {platformLabel === 'ChatGPT' ? (
@@ -1340,10 +1353,53 @@ function RefreshCreditsOptionsModal({
               </span>
             </span>
           </label>
+          <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-card)] p-4">
+            <label htmlFor="refresh-proxy-mode" className="block text-sm font-medium text-[var(--text-primary)]">
+              本次刷新使用的代理
+            </label>
+            <p className="mt-1 text-xs leading-5 text-[var(--text-muted)]">
+              仅影响本次刷新额度/有效性检测；选择直连或前置代理可避免消耗代理服务流量。检测失效后自动重登也会沿用这里选择的代理。
+            </p>
+            <select
+              id="refresh-proxy-mode"
+              value={proxyMode}
+              onChange={e => setProxyMode(e.target.value)}
+              className="mt-3 w-full rounded-xl border border-[var(--border)] bg-[var(--bg-hover)] px-3 py-2 text-sm outline-none focus:border-[var(--text-accent)]"
+            >
+              <option value="direct">直连</option>
+              <option value="proxy_service">代理服务</option>
+              <option value="manual">手动填写代理</option>
+              {frontProxyUrl ? <option value="front_proxy">前置代理（系统设置）</option> : null}
+            </select>
+            {proxyMode === 'manual' ? (
+              <input
+                value={proxyValue}
+                onChange={e => setProxyValue(e.target.value)}
+                placeholder="socks5://user:pass@host:port"
+                spellCheck={false}
+                className="mt-2 w-full rounded-xl border border-[var(--border)] bg-[var(--bg-hover)] px-3 py-2 font-mono text-xs outline-none focus:border-[var(--text-accent)]"
+              />
+            ) : null}
+            {proxyMode === 'front_proxy' ? (
+              <div className="mt-2 text-xs text-[var(--text-muted)]">使用系统设置中已配置的前置代理。</div>
+            ) : null}
+          </div>
         </div>
         <div className="flex items-center justify-end gap-2 border-t border-[var(--border)] px-6 py-4">
           <Button variant="outline" size="sm" onClick={onClose}>取消</Button>
-          <Button size="sm" onClick={() => onSubmit({ reloginInvalid, reloginAll })}>
+          <Button
+            size="sm"
+            disabled={(proxyMode === 'manual' && !proxyValue.trim()) || (proxyMode === 'front_proxy' && !frontProxyUrl)}
+            onClick={() => {
+              const effectiveMode = proxyMode === 'front_proxy' ? 'manual' : proxyMode
+              const effectiveValue = proxyMode === 'front_proxy'
+                ? frontProxyUrl
+                : proxyMode === 'manual'
+                  ? proxyValue.trim()
+                  : ''
+              onSubmit({ reloginInvalid, reloginAll, proxyMode: effectiveMode, proxyValue: effectiveValue })
+            }}
+          >
             开始刷新
           </Button>
         </div>
@@ -2676,6 +2732,7 @@ export default function Accounts() {
   const [batchTaskStatus, setBatchTaskStatus] = useState<string | null>(null)
   const [batchProxyMode, setBatchProxyMode] = useState('direct')
   const [batchProxyValue, setBatchProxyValue] = useState('')
+  const [frontProxyUrl, setFrontProxyUrl] = useState('')
   const [batchCodexOAuthMode, setBatchCodexOAuthMode] = useState('browser')
   const [batchCodexConcurrency, setBatchCodexConcurrency] = useState(2)
   const [pushTargets, setPushTargets] = useState<PushTarget[]>([])
@@ -2692,6 +2749,7 @@ export default function Accounts() {
     getConfig().then((config) => {
       setBatchProxyMode(String(config.account_validity_proxy_mode || 'direct'))
       setBatchProxyValue(String(config.account_validity_proxy_url || ''))
+      setFrontProxyUrl(String(config.front_proxy_url || '').trim())
     }).catch(() => {})
     getPlatforms().then((list: any[]) => {
       const map: Record<string, any> = {}
@@ -2912,9 +2970,6 @@ export default function Accounts() {
   }
   const refreshTargetCount = selectedCount || total
   const refreshScopeLabel = selectedCount > 0 ? '已选账号' : '当前完整筛选结果'
-  const refreshProxyLabel = batchProxyMode === 'manual'
-    ? `手动代理 ${batchProxyValue.trim() || '未填写'}`
-    : (batchProxyMode === 'proxy_service' ? '代理服务' : '直连')
   const startBatchSelectedAction = async (kind: 'relogin' | 'reset_password') => {
     if (selectedCount === 0) return
     const label = kind === 'relogin' ? '重新登录（密码+2FA 刷新）' : '重置密码（邮箱+2FA）'
@@ -2963,7 +3018,17 @@ export default function Accounts() {
     }
   }
 
-  const startBatchRefresh = async ({ reloginInvalid, reloginAll }: { reloginInvalid: boolean; reloginAll: boolean }) => {
+  const startBatchRefresh = async ({
+    reloginInvalid,
+    reloginAll,
+    proxyMode,
+    proxyValue,
+  }: {
+    reloginInvalid: boolean
+    reloginAll: boolean
+    proxyMode: string
+    proxyValue: string
+  }) => {
     setShowRefreshOptions(false)
     setBatchRefreshing(true)
     try {
@@ -2976,16 +3041,16 @@ export default function Accounts() {
           ids: hasSelection ? [...selectedIds] : [],
           select_all: !hasSelection,
           filters: !hasSelection ? toApiFilters(filters) : {},
-          platform_proxy_mode: batchProxyMode,
-          platform_proxy_value: batchProxyValue.trim(),
+          platform_proxy_mode: proxyMode,
+          platform_proxy_value: proxyValue.trim(),
           concurrency: batchCodexConcurrency,
           relogin_invalid: reloginInvalid && !reloginAll,
           relogin_all: reloginAll,
           relogin_params: (reloginInvalid || reloginAll) ? {
             browser_mode: 'headless',
             keep_browser_open: 'false',
-            platform_proxy_mode: batchProxyMode,
-            platform_proxy_value: batchProxyValue.trim(),
+            platform_proxy_mode: proxyMode,
+            platform_proxy_value: proxyValue.trim(),
           } : {},
         }),
       })
@@ -3014,8 +3079,10 @@ export default function Accounts() {
           targetCount={refreshTargetCount}
           scopeLabel={refreshScopeLabel}
           platformLabel={platformLabel}
-          proxyLabel={refreshProxyLabel}
           concurrency={batchCodexConcurrency}
+          initialProxyMode={batchProxyMode}
+          initialProxyValue={batchProxyValue}
+          frontProxyUrl={frontProxyUrl}
           onClose={() => setShowRefreshOptions(false)}
           onSubmit={startBatchRefresh}
         />

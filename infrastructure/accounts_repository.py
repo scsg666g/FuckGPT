@@ -6,6 +6,7 @@ from sqlalchemy import delete, func
 from sqlmodel import Session, select
 
 from core.account_display import build_account_display_summary
+from core.account_graph import backfill_plan_metadata
 from core.account_traffic import load_traffic_summaries
 from core.datetime_utils import ensure_utc_datetime, serialize_datetime
 from core.db import AccountModel, AccountPushDeliveryModel, engine
@@ -400,6 +401,8 @@ class AccountsRepository:
         session: Session, models: list[AccountModel], *, for_filtering: bool
     ) -> list[AccountRecord]:
         account_ids = [int(model.id or 0) for model in models if model.id]
+        if backfill_plan_metadata(session, models):
+            session.commit()
         graphs = load_account_graphs(session, account_ids, for_filtering=for_filtering)
         missing = [
             model
@@ -682,6 +685,7 @@ class AccountsRepository:
                     "plan_state": item.plan_state,
                     "validity_status": item.validity_status,
                     "display_status": item.display_status,
+                    "checked_at": ((item.account_view or {}).get("status") or {}).get("checked_at"),
                 }
                 for item in records
             ],
