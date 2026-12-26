@@ -1416,3 +1416,71 @@ def test_enable_2fa_batch_endpoint_creates_action_task(client, monkeypatch):
     assert captured["params"]["enable_2fa"] is True
     assert captured["params"]["login_mode"] == "protocol"
     assert captured["account_ids"] == [account_id]
+
+
+def test_post_registration_enable_2fa_overrides_and_restores_proxy(client, monkeypatch):
+    from types import SimpleNamespace
+
+    from application import tasks as task_module
+    from core.base_platform import Account, AccountStatus
+
+    account = Account(
+        platform="chatgpt",
+        email="post-2fa-proxy@test.com",
+        password="Secret123!",
+        status=AccountStatus.REGISTERED,
+        extra={"access_token": "old-token", "account_source": "registration"},
+    )
+    saved = save_account(account)
+    account_id = int(saved.id)
+    account.id = account_id
+    seen_proxies = []
+
+    class FakePlatform:
+        def __init__(self):
+            self.config = SimpleNamespace(proxy="http://registration-proxy.example:8080")
+
+        def execute_action(self, action_id, target, params):
+            seen_proxies.append(self.config.proxy)
+            return {
+                "ok": True,
+                "data": {
+                    "totp_secret": "JBSWY3DPEHPK3PXP",
+                    "totp_enabled": True,
+                    "mfa_enabled": True,
+                    "access_token": "fresh-token",
+                    "registration_auth_mode": "password_totp",
+                },
+            }
+
+    class Logger:
+        def is_cancel_requested(self):
+            return False
+
+        def log(self, message, **kwargs):
+            pass
+
+    platform = FakePlatform()
+    task_module._post_registration_enable_2fa(
+        platform,
+        account,
+        saved_account_id=account_id,
+        logger=Logger(),
+        proxy_mode="direct",
+    )
+    assert seen_proxies == [None]
+    assert platform.config.proxy == "http://registration-proxy.example:8080"
+
+    monkeypatch.setattr(
+        "core.proxy_chain.get_front_proxy_url",
+        lambda: "http://front-proxy.example:7890",
+    )
+    task_module._post_registration_enable_2fa(
+        platform,
+        account,
+        saved_account_id=account_id,
+        logger=Logger(),
+        proxy_mode="front_proxy",
+    )
+    assert seen_proxies == [None, "http://front-proxy.example:7890"]
+    assert platform.config.proxy == "http://registration-proxy.example:8080"

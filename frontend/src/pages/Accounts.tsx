@@ -499,6 +499,7 @@ function RegisterModal({
   const [concurrency, setConcurrency] = useState('1')
   const [platformProxyMode, setPlatformProxyMode] = useState('direct')
   const [platformProxyValue, setPlatformProxyValue] = useState('')
+  const [enable2FAProxyMode, setEnable2FAProxyMode] = useState('follow_platform')
   const [preferPasswordRegistration, setPreferPasswordRegistration] = useState(true)
   const [autoEnable2FA, setAutoEnable2FA] = useState(true)
   const [browserVisible, setBrowserVisible] = useState(false)
@@ -635,6 +636,7 @@ function RegisterModal({
       }
       if (platformMeta?.name === 'chatgpt') {
         extra.enable_2fa_after_register = autoEnable2FA
+        extra.enable_2fa_proxy_mode = autoEnable2FA ? enable2FAProxyMode : 'follow_platform'
       }
       if (platformMeta?.name === 'chatgpt' && selection.executorType !== 'protocol') {
         extra.prefer_password_registration = preferPasswordRegistration
@@ -925,6 +927,27 @@ function RegisterModal({
                     <div className="mt-2 text-xs text-[var(--text-muted)]">
                       邮箱 API 默认跟随 ChatGPT/Codex 代理，不再单独配置。
                     </div>
+                    {platformMeta?.name === 'chatgpt' ? (
+                      <div className="mt-3 border-t border-[var(--border)] pt-3">
+                        <label htmlFor="enable-2fa-proxy-mode" className="text-xs text-[var(--text-muted)] block mb-1">
+                          开启 2FA 代理
+                        </label>
+                        <select
+                          id="enable-2fa-proxy-mode"
+                          value={enable2FAProxyMode}
+                          disabled={!autoEnable2FA}
+                          onChange={(e) => setEnable2FAProxyMode(e.target.value)}
+                          className="control-surface control-surface-compact appearance-none disabled:opacity-50"
+                        >
+                          <option value="follow_platform">跟随 ChatGPT/Codex 代理</option>
+                          <option value="direct">直连</option>
+                          <option value="front_proxy">前置代理（系统设置）</option>
+                        </select>
+                        <div className="mt-1 text-xs text-[var(--text-muted)]">
+                          仅影响注册完成后自动开启 2FA 的登录流程。选择直连或前置代理可不消耗代理服务流量；前置代理需先在系统设置中配置。
+                        </div>
+                      </div>
+                    ) : null}
                   </div>
 
 

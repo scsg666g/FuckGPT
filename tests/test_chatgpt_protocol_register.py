@@ -2096,3 +2096,75 @@ def test_sentinel_runtime_releases_failed_camoufox_startup(monkeypatch):
         raise AssertionError("expected Camoufox startup error")
 
     assert events == ["enter", "exit"]
+
+
+def test_auth_asset_cache_reuses_and_sanitizes_headers(monkeypatch, tmp_path):
+    from platforms.chatgpt import protocol_register as pr
+
+    monkeypatch.setenv("CHATGPT_AUTH_ASSET_CACHE_DIR", str(tmp_path))
+    url = "https://auth-cdn.oaistatic.com/assets/cache-roundtrip-test.js"
+    pr._AUTH_ASSET_MEMORY.pop(url, None)
+
+    class _Response:
+        status = 200
+        headers = {
+            "content-type": "application/javascript",
+            "content-encoding": "gzip",
+            "content-length": "9",
+            "set-cookie": "secret=1",
+        }
+
+        def body(self):
+            return b"console.log(1);"
+
+    class _Route:
+        def __init__(self):
+            self.fetch_calls = 0
+            self.fulfilled = []
+
+        def fetch(self, **_kwargs):
+            self.fetch_calls += 1
+            return _Response()
+
+        def fulfill(self, **kwargs):
+            self.fulfilled.append(kwargs)
+
+        def continue_(self):
+            pass
+
+    runtime = pr._SentinelBrowserRuntime.__new__(pr._SentinelBrowserRuntime)
+    route = _Route()
+    assert runtime._fetch_cached_asset(route, url) is True
+    assert route.fetch_calls == 1
+    assert route.fulfilled[-1]["body"] == b"console.log(1);"
+    headers = {key.lower() for key in route.fulfilled[-1]["headers"]}
+    assert "content-encoding" not in headers
+    assert "content-length" not in headers
+
+    route2 = _Route()
+    assert runtime._serve_cached_asset(route2, url) is True
+    assert route2.fetch_calls == 0
+    assert route2.fulfilled[-1]["body"] == b"console.log(1);"
+
+
+def test_oauth_callback_cookie_parser_and_telemetry_block():
+    from platforms.chatgpt import protocol_register as pr
+
+    cookies = pr._parse_set_cookie_header(
+        "__Secure-next-auth.session-token=token123; Path=/; HttpOnly; Secure; SameSite=Lax",
+        "https://chatgpt.com/api/auth/callback/openai",
+    )
+    assert cookies == [
+        {
+            "name": "__Secure-next-auth.session-token",
+            "value": "token123",
+            "domain": "chatgpt.com",
+            "path": "/",
+            "secure": True,
+            "httpOnly": True,
+            "sameSite": "Lax",
+        }
+    ]
+    assert pr._is_telemetry_url("https://auth.openai.com/awe/api/v2/rum?x=1") is True
+    assert pr._is_telemetry_url("https://chatgpt.com/ces/v1/rgstr") is True
+    assert pr._is_telemetry_url("https://auth.openai.com/api/accounts/authorize/continue") is False

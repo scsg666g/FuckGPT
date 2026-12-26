@@ -6,13 +6,16 @@ official Sentinel JavaScript required for the create-account security token.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import contextlib
+import os
 import random
 import threading
 import time
 import uuid
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Callable
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
@@ -234,6 +237,420 @@ def _transient_auth_error(message: str) -> RuntimeError:
     return error
 
 
+_AUTH_ASSET_CACHE_LOCK = threading.Lock()
+_AUTH_ASSET_WARM_LOCK = threading.Lock()
+_AUTH_ASSET_URL_LOCKS: dict[str, threading.Lock] = {}
+_AUTH_ASSET_MEMORY: dict[str, tuple[int, dict[str, str], bytes]] = {}
+_AUTH_ASSET_CACHE_MAX_BYTES = 128 * 1024 * 1024
+_AUTH_ASSET_WARM_TTL_SECONDS = 60
+_AUTH_ASSET_WARMED_AT = 0.0
+_AUTH_ASSET_ONDEMAND_BUDGET = 12
+_AUTH_ASSET_STORE_COUNT = 0
+_AUTH_ASSET_CACHE_HEADER_DROP = frozenset(
+    {
+        "content-encoding",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "set-cookie",
+        "set-cookie2",
+        "proxy-authenticate",
+        "www-authenticate",
+        "content-range",
+    }
+)
+
+
+def _auth_asset_cache_dir() -> Path:
+    configured = str(os.environ.get("CHATGPT_AUTH_ASSET_CACHE_DIR") or "").strip()
+    root = (
+        Path(configured)
+        if configured
+        else Path(__file__).resolve().parents[2] / "data" / "cache" / "auth_assets"
+    )
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return root
+
+
+def _is_telemetry_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+        host = str(parsed.hostname or "").lower()
+        path = str(parsed.path or "")
+    except Exception:
+        return False
+    if host == "auth.openai.com" and path.startswith("/awe/api/"):
+        return True
+    if host == "chatgpt.com" and path.startswith("/ces/"):
+        return True
+    return False
+
+
+def _parse_set_cookie_header(raw: str, request_url: str) -> list[dict]:
+    from email.utils import parsedate_to_datetime
+    from http.cookies import SimpleCookie
+
+    host = str(urlparse(request_url).hostname or "").strip()
+    if not host or not raw:
+        return []
+    jar = SimpleCookie()
+    try:
+        jar.load(raw)
+    except Exception:
+        return []
+    now = time.time()
+    cookies: list[dict] = []
+    for name, morsel in jar.items():
+        domain = str(morsel["domain"] or host).strip()
+        if not domain:
+            continue
+        entry = {
+            "name": name,
+            "value": morsel.value,
+            "domain": domain,
+            "path": str(morsel["path"] or "/"),
+            "secure": bool(morsel["secure"]),
+            "httpOnly": bool(morsel["httponly"]),
+        }
+        samesite = str(morsel["samesite"] or "").strip().lower()
+        if samesite in {"lax", "strict", "none"}:
+            entry["sameSite"] = samesite.capitalize()
+        max_age = str(morsel["max-age"] or "").strip()
+        if max_age:
+            try:
+                entry["expires"] = now + int(max_age)
+            except ValueError:
+                pass
+        elif morsel["expires"]:
+            try:
+                entry["expires"] = parsedate_to_datetime(morsel["expires"]).timestamp()
+            except Exception:
+                pass
+        cookies.append(entry)
+    return cookies
+
+
+def _is_sentinel_sdk_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+        host = str(parsed.hostname or "").lower()
+        path = str(parsed.path or "")
+    except Exception:
+        return False
+    return bool(
+        host == "sentinel.openai.com"
+        and path.startswith("/sentinel/")
+        and path.endswith("/sdk.js")
+    )
+
+
+def _auth_asset_cache_allowed(url: str, method: str = "GET") -> bool:
+    if str(method or "").upper() != "GET":
+        return False
+    try:
+        parsed = urlparse(url)
+        host = str(parsed.hostname or "").lower()
+        path = str(parsed.path or "")
+    except Exception:
+        return False
+    if host == "auth-cdn.oaistatic.com" and path.startswith("/assets/"):
+        return path.endswith(".js")
+    if host == "sentinel.openai.com" and path.startswith("/sentinel/"):
+        return path.endswith(".js")
+    return False
+
+
+def _take_auth_asset_on_demand_budget() -> bool:
+    global _AUTH_ASSET_ONDEMAND_BUDGET
+    with _AUTH_ASSET_CACHE_LOCK:
+        if _AUTH_ASSET_ONDEMAND_BUDGET <= 0:
+            return False
+        _AUTH_ASSET_ONDEMAND_BUDGET -= 1
+        return True
+
+
+def _auth_asset_url_lock(url: str) -> threading.Lock:
+    with _AUTH_ASSET_CACHE_LOCK:
+        lock = _AUTH_ASSET_URL_LOCKS.get(url)
+        if lock is None:
+            lock = threading.Lock()
+            _AUTH_ASSET_URL_LOCKS[url] = lock
+        return lock
+
+
+def _auth_asset_cache_paths(url: str) -> tuple[Path, Path]:
+    key = hashlib.sha256(str(url or "").encode("utf-8")).hexdigest()
+    directory = _auth_asset_cache_dir()
+    return directory / f"{key}.body", directory / f"{key}.json"
+
+
+def _sanitize_auth_asset_headers(headers) -> dict[str, str]:
+    sanitized: dict[str, str] = {}
+    try:
+        items = dict(headers or {}).items()
+    except Exception:
+        items = []
+    for key, value in items:
+        name = str(key or "").strip()
+        if not name or name.lower() in _AUTH_ASSET_CACHE_HEADER_DROP:
+            continue
+        sanitized[name] = str(value)
+    return sanitized
+
+
+def _load_cached_auth_asset(url: str) -> tuple[int, dict[str, str], bytes] | None:
+    with _AUTH_ASSET_CACHE_LOCK:
+        memory_entry = _AUTH_ASSET_MEMORY.get(url)
+    if memory_entry is not None:
+        return memory_entry
+    body_path, meta_path = _auth_asset_cache_paths(url)
+    try:
+        if not body_path.is_file() or not meta_path.is_file():
+            return None
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        status = int(meta.get("status") or 0)
+        if status != 200:
+            return None
+        headers = _sanitize_auth_asset_headers(meta.get("headers") or {})
+        body = body_path.read_bytes()
+        entry = (status, headers, body)
+    except Exception:
+        return None
+    with _AUTH_ASSET_CACHE_LOCK:
+        _AUTH_ASSET_MEMORY[url] = entry
+    return entry
+
+
+def _prune_auth_asset_cache() -> None:
+    try:
+        directory = _auth_asset_cache_dir()
+        entries: list[tuple[float, Path]] = []
+        total = 0
+        for body_path in directory.glob("*.body"):
+            try:
+                stat = body_path.stat()
+            except OSError:
+                continue
+            total += int(stat.st_size)
+            entries.append((float(stat.st_mtime), body_path))
+        if total <= _AUTH_ASSET_CACHE_MAX_BYTES:
+            return
+        entries.sort()
+        for _mtime, body_path in entries:
+            if total <= _AUTH_ASSET_CACHE_MAX_BYTES:
+                break
+            try:
+                total -= int(body_path.stat().st_size)
+            except OSError:
+                pass
+            for path in (body_path, body_path.with_suffix(".json")):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+
+def _auth_asset_index_path() -> Path:
+    return _auth_asset_cache_dir() / "index.json"
+
+
+def _read_auth_asset_index() -> tuple[list[str], float]:
+    try:
+        payload = json.loads(_auth_asset_index_path().read_text(encoding="utf-8"))
+    except Exception:
+        return [], 0.0
+    urls = [
+        str(url).strip()
+        for url in (payload.get("urls") or [])
+        if isinstance(url, str) and _auth_asset_cache_allowed(url)
+    ]
+    try:
+        fetched_at = float(payload.get("fetched_at") or 0.0)
+    except (TypeError, ValueError):
+        fetched_at = 0.0
+    return sorted(set(urls)), fetched_at
+
+
+def _write_auth_asset_index(urls: list[str], fetched_at: float) -> None:
+    path = _auth_asset_index_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_name(path.name + f".{threading.get_ident()}.tmp")
+        temp.write_text(
+            json.dumps(
+                {"fetched_at": fetched_at, "urls": sorted(set(urls))},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        os.replace(temp, path)
+    except Exception:
+        pass
+
+
+def _auth_asset_proxy_config(proxy: str) -> dict[str, str]:
+    text = str(proxy or "").strip()
+    if not text:
+        return {}
+    return {"http": text, "https": text}
+
+
+def _discover_auth_asset_urls(proxy: str) -> list[str]:
+    import re
+
+    session = requests.Session(impersonate="chrome")
+    try:
+        response = session.get(
+            f"{OPENAI_AUTH}/log-in-or-create-account",
+            timeout=20,
+            allow_redirects=True,
+            proxies=_auth_asset_proxy_config(proxy),
+        )
+        if int(getattr(response, "status_code", 0) or 0) != 200:
+            return []
+        html = str(getattr(response, "text", "") or "")
+    except Exception:
+        return []
+    found = set(re.findall(r"https://auth-cdn\.oaistatic\.com/assets/[^\s\"'<>]+", html))
+    try:
+        bootstrap = session.get(
+            "https://sentinel.openai.com/backend-api/sentinel/sdk.js",
+            timeout=20,
+            allow_redirects=True,
+            proxies=_auth_asset_proxy_config(proxy),
+        )
+        if int(getattr(bootstrap, "status_code", 0) or 0) == 200:
+            bootstrap_text = str(getattr(bootstrap, "text", "") or "")
+            found.update(
+                re.findall(
+                    r"https://sentinel\.openai\.com/sentinel/[^\s\"'<>]+/sdk\.js",
+                    bootstrap_text,
+                )
+            )
+    except Exception:
+        pass
+    return sorted(url for url in found if _auth_asset_cache_allowed(url))
+
+
+def _download_auth_assets(urls: list[str], proxy: str) -> int:
+    from concurrent.futures import ThreadPoolExecutor
+
+    proxy_config = _auth_asset_proxy_config(proxy)
+    local = threading.local()
+
+    def _fetch(url: str) -> int:
+        session = getattr(local, "session", None)
+        if session is None:
+            session = requests.Session(impersonate="chrome")
+            local.session = session
+        try:
+            response = session.get(
+                url,
+                timeout=20,
+                allow_redirects=True,
+                proxies=proxy_config,
+            )
+        except Exception:
+            return 0
+        try:
+            status = int(getattr(response, "status_code", 0) or 0)
+            if status != 200:
+                return 0
+            body = bytes(getattr(response, "content", b"") or b"")
+            if not body:
+                return 0
+            _store_cached_auth_asset(url, status, dict(response.headers or {}), body)
+            return 1
+        except Exception:
+            return 0
+
+    fetched = 0
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for result in pool.map(_fetch, urls):
+            fetched += int(result or 0)
+    return fetched
+
+
+def _warm_auth_asset_cache(proxy: str, log_fn=None) -> tuple[int, int]:
+    """Populate immutable auth JS once, shared by every worker in the process."""
+    global _AUTH_ASSET_WARMED_AT, _AUTH_ASSET_ONDEMAND_BUDGET
+    with _AUTH_ASSET_WARM_LOCK:
+        now = time.time()
+        if _AUTH_ASSET_WARMED_AT and now - _AUTH_ASSET_WARMED_AT < _AUTH_ASSET_WARM_TTL_SECONDS:
+            return 0, 0
+        with _AUTH_ASSET_CACHE_LOCK:
+            _AUTH_ASSET_ONDEMAND_BUDGET = 12
+        urls, fetched_at = _read_auth_asset_index()
+        index_fresh = bool(urls) and (now - fetched_at < _AUTH_ASSET_WARM_TTL_SECONDS)
+        if not index_fresh:
+            discovered = _discover_auth_asset_urls(proxy)
+            if discovered:
+                urls = discovered
+                fetched_at = now
+                _write_auth_asset_index(urls, fetched_at)
+        if not urls:
+            _AUTH_ASSET_WARMED_AT = now
+            return 0, 0
+        missing = [url for url in urls if _load_cached_auth_asset(url) is None]
+        cached = len(urls) - len(missing)
+        fetched = _download_auth_assets(missing, proxy) if missing else 0
+        _AUTH_ASSET_WARMED_AT = now
+        if fetched > 0 and callable(log_fn):
+            log_fn(f"认证静态资源缓存预热完成: 新增 {fetched} 个，复用 {cached} 个")
+        return fetched, cached
+
+
+def _store_cached_auth_asset(
+    url: str,
+    status: int,
+    headers: dict[str, str],
+    body: bytes,
+) -> None:
+    global _AUTH_ASSET_STORE_COUNT
+    if int(status) != 200 or not body:
+        return
+    safe_headers = _sanitize_auth_asset_headers(headers)
+    entry = (200, safe_headers, body)
+    with _AUTH_ASSET_CACHE_LOCK:
+        _AUTH_ASSET_MEMORY[url] = entry
+    body_path, meta_path = _auth_asset_cache_paths(url)
+    suffix = f".{threading.get_ident()}.tmp"
+    try:
+        body_path.parent.mkdir(parents=True, exist_ok=True)
+        temp_body = body_path.with_name(body_path.name + suffix)
+        temp_meta = meta_path.with_name(meta_path.name + suffix)
+        temp_body.write_bytes(body)
+        temp_meta.write_text(
+            json.dumps(
+                {"url": url, "status": 200, "headers": safe_headers},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        os.replace(temp_body, body_path)
+        os.replace(temp_meta, meta_path)
+    except Exception:
+        try:
+            temp_body.unlink()
+        except Exception:
+            pass
+        try:
+            temp_meta.unlink()
+        except Exception:
+            pass
+    with _AUTH_ASSET_CACHE_LOCK:
+        _AUTH_ASSET_STORE_COUNT += 1
+        should_prune = _AUTH_ASSET_STORE_COUNT % 32 == 0
+    if should_prune:
+        _prune_auth_asset_cache()
+
+
 class _SentinelBrowserRuntime:
     """Hidden Camoufox context for auth initialization and Sentinel tokens.
 
@@ -290,8 +707,15 @@ class _SentinelBrowserRuntime:
         del user_agent  # Camoufox supplies a coherent browser fingerprint.
         self._session = session
         self._log = log_fn or (lambda _message: None)
+        self._proxy = str(proxy or "").strip()
         self._device_id = str(device_id or "").strip()
         self._strict_asset_blocking = False
+        self._minimal_chatgpt_home = False
+        self._oauth_callback_handled = False
+        try:
+            _warm_auth_asset_cache(self._proxy, log_fn=self._log)
+        except Exception as exc:
+            self._log(f"认证静态资源缓存预热跳过: {str(exc)[:120]}")
         self._camoufox = None
         self._browser = None
         self._page = None
@@ -348,20 +772,114 @@ class _SentinelBrowserRuntime:
             ):
                 route.abort()
                 return
+            if _is_telemetry_url(url):
+                route.abort()
+                return
+            if getattr(self, "_minimal_chatgpt_home", False) and resource_type == "document":
+                parsed = urlparse(url)
+                path = str(parsed.path or "")
+                if host == "chatgpt.com" and path.startswith("/api/auth/callback"):
+                    if self._handle_oauth_callback(route, url):
+                        return
+                if host == "chatgpt.com" and not path.startswith("/api/auth/"):
+                    route.fulfill(
+                        status=200,
+                        content_type="text/html; charset=utf-8",
+                        body="<!doctype html><html><head><title>ChatGPT</title></head><body></body></html>",
+                    )
+                    return
             if (
-                self._strict_asset_blocking
+                getattr(self, "_strict_asset_blocking", False)
                 and resource_type in {"script", "stylesheet", "font", "image", "media"}
                 and not host.endswith("challenges.cloudflare.com")
                 and not host.endswith("hcaptcha.com")
             ):
                 route.abort()
                 return
+            if resource_type in {"script", "stylesheet"} and _auth_asset_cache_allowed(
+                url, str(getattr(request, "method", "GET") or "GET")
+            ):
+                if self._serve_cached_asset(route, url):
+                    return
+                if _is_sentinel_sdk_url(url) or _take_auth_asset_on_demand_budget():
+                    if self._fetch_cached_asset(route, url):
+                        return
             route.continue_()
         except Exception:
             try:
                 route.continue_()
             except Exception:
                 pass
+
+    def _serve_cached_asset(self, route, url: str) -> bool:
+        """Serve immutable auth assets once downloaded instead of per worker."""
+        cached = _load_cached_auth_asset(url)
+        if cached is None:
+            return False
+        status, headers, body = cached
+        route.fulfill(status=status, headers=headers, body=body)
+        return True
+
+    def _apply_set_cookie_headers(self, request_url: str, headers_array) -> None:
+        entries: list[dict] = []
+        for item in list(headers_array or []):
+            try:
+                name = str(item.get("name") or "")
+                value = str(item.get("value") or "")
+            except Exception:
+                continue
+            if name.lower() != "set-cookie":
+                continue
+            entries.extend(_parse_set_cookie_header(value, request_url))
+        if not entries:
+            return
+        for entry in entries:
+            try:
+                self._page.context.add_cookies([entry])
+            except Exception:
+                pass
+
+    def _handle_oauth_callback(self, route, url: str) -> bool:
+        try:
+            response = route.fetch(max_redirects=0)
+            status = int(getattr(response, "status", 0) or 0)
+            headers_array = []
+            try:
+                headers_array = list(response.headers_array or [])
+            except Exception:
+                headers_array = []
+            self._apply_set_cookie_headers(url, headers_array)
+            if 200 <= status < 400:
+                self._oauth_callback_handled = True
+                route.fulfill(
+                    status=200,
+                    content_type="text/html; charset=utf-8",
+                    body="<!doctype html><html><head><title>ChatGPT</title></head><body></body></html>",
+                )
+                self._log("OAuth callback 已同步会话 Cookie（跳过首页加载）")
+                return True
+        except Exception as exc:
+            self._log(f"OAuth callback 轻量处理失败，回退完整加载: {str(exc)[:120]}")
+        return False
+
+    def _fetch_cached_asset(self, route, url: str) -> bool:
+        """Fetch a tiny versioned Sentinel SDK on miss, then share it."""
+        with _auth_asset_url_lock(url):
+            cached = _load_cached_auth_asset(url)
+            if cached is None:
+                response = route.fetch()
+                status = int(getattr(response, "status", 0) or 0)
+                headers = _sanitize_auth_asset_headers(
+                    dict(getattr(response, "headers", {}) or {})
+                )
+                body = bytes(response.body() or b"")
+                if status == 200 and body:
+                    _store_cached_auth_asset(url, status, headers, body)
+                route.fulfill(status=status, headers=headers, body=body)
+                return True
+            status, headers, body = cached
+        route.fulfill(status=status, headers=headers, body=body)
+        return True
 
     @classmethod
     def create(cls, *args, **kwargs):
@@ -706,30 +1224,37 @@ class _SentinelBrowserRuntime:
         # The account already exists at this point; only cookies and the
         # session JSON are needed, so skip SPA bundles and static assets.
         self._strict_asset_blocking = True
+        self._minimal_chatgpt_home = True
+        self._oauth_callback_handled = False
         self.sync_cookies_from_session()
         try:
-            _goto_with_retry(
-                self._page,
-                callback_url,
-                wait_until="domcontentloaded",
-                timeout=30_000,
-                log=self._log,
-            )
-        except Exception:
             try:
-                self._page.goto(callback_url, wait_until="domcontentloaded", timeout=30_000)
+                _goto_with_retry(
+                    self._page,
+                    callback_url,
+                    wait_until="domcontentloaded",
+                    timeout=30_000,
+                    log=self._log,
+                )
             except Exception:
-                pass
-        deadline = time.time() + 20
-        while time.time() < deadline:
-            try:
-                current = str(self._page.url or "")
-            except Exception:
-                current = ""
-            if "chatgpt.com" in current and "/api/auth/callback" not in current:
-                break
-            time.sleep(0.5)
-        self.export_cookies()
+                try:
+                    self._page.goto(callback_url, wait_until="domcontentloaded", timeout=30_000)
+                except Exception:
+                    pass
+            if not self._oauth_callback_handled:
+                deadline = time.time() + 20
+                while time.time() < deadline:
+                    try:
+                        current = str(self._page.url or "")
+                    except Exception:
+                        current = ""
+                    if "chatgpt.com" in current and "/api/auth/callback" not in current:
+                        break
+                    time.sleep(0.5)
+            self.export_cookies()
+        finally:
+            self._minimal_chatgpt_home = False
+            self._oauth_callback_handled = False
 
     def fetch_json(self, url: str) -> dict:
         """GET a JSON endpoint inside the browser context (Cloudflare-safe)."""

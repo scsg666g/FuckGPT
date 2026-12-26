@@ -1810,12 +1810,34 @@ def _sleep_cancelable(seconds: float, cancel_check: Callable[[], bool]) -> bool:
     return bool(cancel_check())
 
 
+def _resolve_post_registration_2fa_proxy(
+    mode: Any,
+    *,
+    registration_proxy: str | None,
+) -> tuple[str | None, str]:
+    """Resolve the proxy used by automatic post-registration 2FA enrollment."""
+    normalized = str(mode or "").strip().lower()
+    if normalized in {"", "follow", "follow_platform", "registration", "platform"}:
+        return registration_proxy, "follow_platform"
+    if normalized in {"direct", "none", "off"}:
+        return None, "direct"
+    if normalized in {"front_proxy", "front", "前置代理"}:
+        from core.proxy_chain import get_front_proxy_url
+
+        front_proxy = str(get_front_proxy_url() or "").strip()
+        if not front_proxy:
+            raise RuntimeError("2FA 代理模式为前置代理，但系统设置中未配置前置代理")
+        return front_proxy, "front_proxy"
+    raise RuntimeError(f"不支持的 2FA 代理模式: {mode}")
+
+
 def _post_registration_enable_2fa(
     platform,
     account,
     *,
     saved_account_id: int,
     logger: TaskLogger,
+    proxy_mode: str = "follow_platform",
 ) -> None:
     """Enable TOTP after a real password login so password stays usable.
 
@@ -1827,17 +1849,42 @@ def _post_registration_enable_2fa(
     try:
         if logger.is_cancel_requested():
             return
+        config = getattr(platform, "config", None)
+        original_proxy = getattr(config, "proxy", None) if config is not None else None
+        resolved_proxy, resolved_mode = _resolve_post_registration_2fa_proxy(
+            proxy_mode,
+            registration_proxy=original_proxy,
+        )
+        if resolved_mode == "direct":
+            proxy_text = "直连"
+        elif resolved_mode == "front_proxy":
+            proxy_text = f"前置代理 -> {mask_proxy_url(resolved_proxy)}"
+        else:
+            proxy_text = (
+                f"跟随注册代理 -> {mask_proxy_url(resolved_proxy)}"
+                if resolved_proxy
+                else "跟随注册代理（直连）"
+            )
+        logger.log(f"{account.email} 2FA 使用代理: {proxy_text}（{resolved_mode}）")
         logger.log(f"{account.email} 注册后执行密码验证并开启 2FA...")
         setattr(account, "id", int(saved_account_id or 0))
-        result = platform.execute_action(
-            "enable_2fa",
-            account,
-            {
-                "browser_mode": "headless",
-                "keep_browser_open": "false",
-                "login_mode": "protocol",
-            },
-        )
+        proxy_applied = False
+        try:
+            if config is not None and hasattr(config, "proxy"):
+                config.proxy = resolved_proxy
+                proxy_applied = True
+            result = platform.execute_action(
+                "enable_2fa",
+                account,
+                {
+                    "browser_mode": "headless",
+                    "keep_browser_open": "false",
+                    "login_mode": "protocol",
+                },
+            )
+        finally:
+            if proxy_applied:
+                config.proxy = original_proxy
         if logger.is_cancel_requested():
             return
         data = result.get("data") if isinstance(result, dict) else None
@@ -2398,6 +2445,7 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                     account,
                     saved_account_id=saved_account_id,
                     logger=logger,
+                    proxy_mode=str(extra.get("enable_2fa_proxy_mode") or ""),
                 )
             post_codex_oauth = dict((account.extra or {}).get("post_codex_oauth") or {})
             auto_codex_oauth_enabled = str(extra.get("auto_codex_oauth_after_register") or "").strip().lower() in {
