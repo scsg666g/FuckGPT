@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse
 from core.totp import normalize_secret, totp_code
 from .constants import CHATGPT_APP, OPENAI_AUTH
 from .mfa import TotpSetupError, setup_totp
-from .protocol_register import ChatGPTProtocolRegister, _response_error, _response_json
+from .protocol_register import ChatGPTProtocolRegister, _random_profile, _response_error, _response_json
 
 
 def _step(data: dict | None) -> tuple[str, str]:
@@ -320,6 +320,8 @@ class ChatGPTProtocolLogin(ChatGPTProtocolRegister):
                     kind = "login"
                 elif path == "/email-verification":
                     kind = "email_otp_verification"
+                elif path.startswith("/about-you"):
+                    kind = "about_you"
                 elif path == "/add-phone":
                     kind = "add_phone"
                 elif path in {"/authorize/continue", "/workspace", "/consent", "/choose-an-account"} or path.startswith(
@@ -455,6 +457,40 @@ class ChatGPTProtocolLogin(ChatGPTProtocolRegister):
                         continue
                     raise RuntimeError("邮箱验证码验证后仍返回验证码页面")
 
+                if kind == "about_you":
+                    self.log("登录验证进入 about-you 资料页，正在完成账号资料创建...")
+                    headers = {
+                        "referer": self._auth_page_url or f"{OPENAI_AUTH}/email-verification",
+                        "user-agent": self.user_agent,
+                    }
+                    about_response = self.session.get(
+                        current_url,
+                        headers=headers,
+                        allow_redirects=True,
+                    )
+                    if int(getattr(about_response, "status_code", 0) or 0) >= 400:
+                        raise RuntimeError(
+                            f"ChatGPT 资料页访问失败: {_response_error(about_response)}"
+                        )
+                    about_final_url = self._remember_auth_url(about_response, current_url)
+                    name, birthdate = _random_profile()
+                    created = self._create_account(
+                        name,
+                        birthdate,
+                        about_final_url,
+                        refresh_url=current_url,
+                        refresh_referer=headers["referer"],
+                    )
+                    self.log("ChatGPT 账号资料创建成功")
+                    continue_url = str(created.get("continue_url") or "").strip()
+                    if not continue_url:
+                        raise RuntimeError("创建账号资料成功但未返回 OAuth callback 地址")
+                    data = {
+                        "page": {"type": "external_url"},
+                        "continue_url": urljoin(OPENAI_AUTH, continue_url),
+                    }
+                    continue
+
                 if kind == "add_phone":
                     raise RuntimeError("登录需要手机号验证，当前协议登录流程不支持")
 
@@ -543,18 +579,21 @@ class ChatGPTProtocolLogin(ChatGPTProtocolRegister):
                 except Exception:
                     pass
             self._sync_device_id()
-            self._open_sentinel_page(f"{OPENAI_AUTH}/email-verification")
+            bootstrap_url = self._bootstrap_login_session(email)
             data = self._auth_post(
                 "/api/accounts/authorize/continue",
-                {"username": {"value": email, "kind": "email"}},
-                f"{OPENAI_AUTH}/log-in",
+                {
+                    "username": {"value": email, "kind": "email"},
+                    "screen_hint": "login",
+                },
+                bootstrap_url,
                 "authorize_continue",
             )
             page_type, next_url = _step(data)
             auth_url = next_url or ""
             self.log(f"重置密码授权步骤: {page_type or 'email_verification'}")
             token = ""
-            for candidate in (next_url,):
+            for candidate in (next_url, bootstrap_url):
                 try:
                     token = str(
                         (parse_qs(urlparse(candidate).query).get("auth_page") or [""])[0]
@@ -581,7 +620,7 @@ class ChatGPTProtocolLogin(ChatGPTProtocolRegister):
                 )
             self._remember_auth_url(page_response, password_url)
             self._sync_device_id()
-            self._open_sentinel_page(auth_url or f"{OPENAI_AUTH}/email-verification")
+            self._open_sentinel_page(password_url)
             self.log("请求重置密码邮箱验证码...")
             self._auth_post(
                 "/api/accounts/password/send-otp",
@@ -638,7 +677,7 @@ class ChatGPTProtocolLogin(ChatGPTProtocolRegister):
             self._auth_post(
                 "/api/accounts/password/reset",
                 {"password": password},
-                password_url,
+                reset_url,
                 "password_reset",
             )
             self.log("ChatGPT 账号密码重置成功")

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import threading
 import time
+import uuid
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -21,7 +22,14 @@ from core.api_mailbox import ApiMailboxPool, ApiMailboxPoolEmptyError
 from core.api_mailbox import ApiMailboxEntry
 from core.mailbox_lifecycle import MailboxAllocationLifecycle, alias_group_key
 from core.proxy_chain import get_front_proxy_url
+from core.worker_proxy import WorkerProxyManager, WorkerProxyPolicy
 from infrastructure.provider_settings_repository import ProviderSettingsRepository
+from services.mailbox_recovery import (
+    get_recoverable_resource,
+    list_pending_recoverable_resources,
+    record_recovery_failure,
+    recover_pending_mailbox,
+)
 from services.task_runtime import task_runtime
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -67,7 +75,10 @@ class AutoRegisterService:
             "failed": 0,
             "retry_waiting": 0,
             "exhausted": 0,
+            "recovered": 0,
+            "recovery_failed": 0,
         }
+        self._recovery_active: dict[int, dict[str, Any]] = {}
         self._idle_signature = ""
         self._last_idle_log_at = 0.0
 
@@ -162,6 +173,192 @@ class AutoRegisterService:
                 self._status = "stopped"
                 self._thread = None
         return self.snapshot()
+
+    def _resolve_recovery_proxy(
+        self,
+        cfg: dict[str, Any],
+    ) -> tuple[str | None, Any, str]:
+        mode = str(cfg.get("auto_register_recovery_proxy_mode") or "follow_platform").strip().lower()
+        value = str(cfg.get("auto_register_recovery_proxy_value") or "").strip()
+        if mode == "follow_platform":
+            mode = str(cfg.get("auto_register_proxy_mode") or "direct").strip().lower()
+            value = str(cfg.get("auto_register_proxy_value") or "").strip()
+        if mode == "front_proxy":
+            front = str(get_front_proxy_url() or "").strip()
+            if not front:
+                raise RuntimeError("恢复代理选择前置代理，但系统设置中未配置前置代理")
+            return front, None, f"前置代理 {mask_proxy(front)}"
+        if mode == "proxy_service":
+            lease = WorkerProxyManager().acquire(
+                scope_id=f"auto-recovery-{uuid.uuid4().hex}",
+                log_fn=self._log,
+                policy=WorkerProxyPolicy.load(),
+            )
+            return lease.url, lease, f"代理服务 {mask_proxy(lease.url)}"
+        if mode == "manual":
+            if not value:
+                raise RuntimeError("恢复代理选择手动代理，但未填写代理地址")
+            return value, None, f"手动代理 {mask_proxy(value)}"
+        return None, None, "直连"
+
+    def start_recovery(self, resource_id: int, *, manual: bool = False) -> dict[str, Any]:
+        rid = int(resource_id)
+        item = get_recoverable_resource(rid)
+        with self._lock:
+            if rid in self._recovery_active:
+                return {
+                    "ok": True,
+                    "started": False,
+                    "message": "该邮箱的登录恢复已经在运行中",
+                    "resource": item,
+                }
+            self._recovery_active[rid] = {
+                "resource_id": rid,
+                "email": item.get("email") or "",
+                "started_at": time.time(),
+                "manual": bool(manual),
+                "status": "running",
+            }
+        cfg = get_auto_register_config()
+        thread = threading.Thread(
+            target=self._recovery_worker,
+            args=(rid, item, cfg),
+            name=f"mailbox-recovery-{rid}",
+            daemon=True,
+        )
+        thread.start()
+        source = "手动" if manual else "自动"
+        self._log(
+            f"启动{source}待复核邮箱登录恢复: {item.get('email')}（resource #{rid}，"
+            f"尝试 #{int(item.get('recovery_attempts') or 0) + 1}）",
+            "info",
+            resource_id=rid,
+            email=item.get("email"),
+        )
+        return {
+            "ok": True,
+            "started": True,
+            "message": "登录恢复任务已启动",
+            "resource": item,
+        }
+
+    def _recovery_worker(self, resource_id: int, item: dict[str, Any], cfg: dict[str, Any]) -> None:
+        email = str(item.get("email") or "")
+        lease = None
+        result: dict[str, Any] = {"ok": False, "error": "恢复流程未完成"}
+        try:
+            proxy, lease, proxy_label = self._resolve_recovery_proxy(cfg)
+            self._log(
+                f"待复核恢复 {email}：使用代理={proxy_label}，OTP 超时="
+                f"{cfg.get('auto_register_recovery_otp_timeout_seconds')}s，"
+                f"2FA={'开启' if cfg.get('auto_register_recovery_enable_2fa') else '关闭'}",
+                "info",
+                resource_id=resource_id,
+                email=email,
+            )
+            result = recover_pending_mailbox(
+                resource_id,
+                proxy=proxy,
+                otp_timeout=int(cfg.get("auto_register_recovery_otp_timeout_seconds") or 180),
+                enable_2fa=bool(cfg.get("auto_register_recovery_enable_2fa")),
+                log_fn=lambda message: self._log(
+                    f"[恢复 {email}] {message}",
+                    "warning" if ("失败" in str(message) or "跳过" in str(message)) else "info",
+                    resource_id=resource_id,
+                    email=email,
+                ),
+            )
+            if result.get("ok"):
+                with self._lock:
+                    self._stats["recovered"] = int(self._stats.get("recovered") or 0) + 1
+                self._log(
+                    f"待复核恢复成功: {email} → 账号 #{result.get('account_id')}"
+                    f"（新密码{'已保存' if result.get('password_saved') else '未设置'}，"
+                    f"2FA={'已开启' if result.get('totp_enabled') else '未开启'}）",
+                    "success",
+                    resource_id=resource_id,
+                    email=email,
+                )
+            else:
+                error = str(result.get("error") or "登录恢复失败")
+                with self._lock:
+                    self._stats["recovery_failed"] = int(self._stats.get("recovery_failed") or 0) + 1
+                try:
+                    record_recovery_failure(
+                        resource_id,
+                        error,
+                        max_attempts=int(cfg.get("auto_register_recovery_max_attempts") or 2),
+                        cooldown_seconds=int(cfg.get("auto_register_recovery_cooldown_seconds") or 600),
+                    )
+                except Exception:
+                    pass
+                self._log(
+                    f"待复核恢复失败: {email}：{error[:300]}",
+                    "error",
+                    resource_id=resource_id,
+                    email=email,
+                )
+        except Exception as exc:
+            error = str(exc)[:300]
+            with self._lock:
+                self._stats["recovery_failed"] = int(self._stats.get("recovery_failed") or 0) + 1
+            try:
+                record_recovery_failure(
+                    resource_id,
+                    error,
+                    max_attempts=int(cfg.get("auto_register_recovery_max_attempts") or 2),
+                    cooldown_seconds=int(cfg.get("auto_register_recovery_cooldown_seconds") or 600),
+                )
+            except Exception:
+                pass
+            self._log(
+                f"待复核恢复异常: {email}：{error}",
+                "error",
+                resource_id=resource_id,
+                email=email,
+            )
+        finally:
+            if lease is not None:
+                try:
+                    lease.release()
+                except Exception:
+                    pass
+            with self._lock:
+                self._recovery_active.pop(resource_id, None)
+
+    def _maybe_auto_recovery(self, cfg: dict[str, Any]) -> None:
+        if not cfg.get("auto_register_recovery_enabled"):
+            return
+        with self._lock:
+            if self._recovery_active or self._active:
+                return
+        max_attempts = int(cfg.get("auto_register_recovery_max_attempts") or 2)
+        now = time.time()
+        try:
+            pending = list_pending_recoverable_resources()
+        except Exception as exc:
+            self._log(f"读取待复核邮箱列表失败: {str(exc)[:200]}", "warning")
+            return
+        for item in pending:
+            if item.get("recovery_exhausted"):
+                continue
+            if int(item.get("recovery_attempts") or 0) >= max_attempts:
+                continue
+            if float(item.get("recovery_next_at") or 0) > now:
+                continue
+            try:
+                self._log(
+                    f"检测到可登录恢复的待复核邮箱: {item.get('email')}"
+                    f"（失败码 {item.get('failure_code') or '-'}，上次错误 "
+                    f"{str(item.get('recovery_last_error') or item.get('last_failure_reason') or '-')[:120]}）",
+                    "info",
+                    resource_id=item.get("resource_id"),
+                    email=item.get("email"),
+                )
+                self.start_recovery(int(item.get("resource_id") or 0), manual=False)
+                return
+            except Exception as exc:
+                self._log(f"自动启动恢复失败: {str(exc)[:200]}", "warning")
 
     def reset_retry_states(self, email: str = "") -> dict[str, Any]:
         with self._lock:
@@ -547,6 +744,8 @@ class AutoRegisterService:
                                 f"检查间隔 {cfg.get('auto_register_poll_seconds')} 秒",
                                 "info",
                             )
+                if not candidates and slots > 0 and not active_emails:
+                    self._maybe_auto_recovery(cfg)
                 if self._stop_event.wait(max(int(cfg.get("auto_register_poll_seconds") or 15), 2)):
                     break
         except Exception as exc:
@@ -583,6 +782,11 @@ class AutoRegisterService:
             active_emails=active_emails,
         )
         with self._lock:
+            try:
+                pending_recovery = list_pending_recoverable_resources()
+            except Exception:
+                pending_recovery = []
+            active_recovery = [dict(item) for item in self._recovery_active.values()]
             active_tasks = []
             for task_id, info in self._active.items():
                 task = get_task(task_id) or {}
@@ -610,6 +814,12 @@ class AutoRegisterService:
                 "last_error": self._last_error,
                 "config": cfg,
                 "stats": dict(self._stats),
+                "recovery": {
+                    "enabled": bool(cfg.get("auto_register_recovery_enabled")),
+                    "pending": pending_recovery[:100],
+                    "active": active_recovery,
+                    "pending_count": len(pending_recovery),
+                },
                 "mailbox": {
                     "provider": provider,
                     "supported": bool(pool_info.get("supported")),

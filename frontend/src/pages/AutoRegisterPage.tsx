@@ -57,6 +57,36 @@ type AutoRegisterStats = {
   failed?: number;
   retry_waiting?: number;
   exhausted?: number;
+  recovered?: number;
+  recovery_failed?: number;
+};
+
+type PendingRecoveryItem = {
+  resource_id: number;
+  email: string;
+  provider_name?: string;
+  review_category?: string;
+  failure_code?: string;
+  recovery_attempts?: number;
+  recovery_next_at?: number;
+  recovery_last_error?: string;
+  recovery_exhausted?: boolean;
+  last_failure_reason?: string;
+};
+
+type ActiveRecoveryItem = {
+  resource_id: number;
+  email: string;
+  started_at?: number;
+  manual?: boolean;
+  status?: string;
+};
+
+type AutoRecoveryStatus = {
+  enabled?: boolean;
+  pending?: PendingRecoveryItem[];
+  active?: ActiveRecoveryItem[];
+  pending_count?: number;
 };
 
 type AutoRegisterStatus = {
@@ -67,6 +97,7 @@ type AutoRegisterStatus = {
   stats?: AutoRegisterStats;
   mailbox?: AutoMailboxSummary;
   active_tasks?: ActiveAutoTask[];
+  recovery?: AutoRecoveryStatus;
   logs?: AutoLog[];
 };
 
@@ -95,6 +126,7 @@ function parseAutoRegisterStatus(raw: unknown): AutoRegisterStatus {
   const data = asRecord(raw);
   const mailboxRaw = asRecord(data.mailbox);
   const statsRaw = asRecord(data.stats);
+  const recoveryRaw = asRecord(data.recovery);
   const activeRaw = Array.isArray(data.active_tasks) ? data.active_tasks : [];
   const logsRaw = Array.isArray(data.logs) ? data.logs : [];
   return {
@@ -108,6 +140,37 @@ function parseAutoRegisterStatus(raw: unknown): AutoRegisterStatus {
       failed: asNumber(statsRaw.failed),
       retry_waiting: asNumber(statsRaw.retry_waiting),
       exhausted: asNumber(statsRaw.exhausted),
+      recovered: asNumber(statsRaw.recovered),
+      recovery_failed: asNumber(statsRaw.recovery_failed),
+    },
+    recovery: {
+      enabled: asBoolean(recoveryRaw.enabled),
+      pending_count: asNumber(recoveryRaw.pending_count),
+      pending: (Array.isArray(recoveryRaw.pending) ? recoveryRaw.pending : []).map((item) => {
+        const row = asRecord(item);
+        return {
+          resource_id: asNumber(row.resource_id),
+          email: asText(row.email),
+          provider_name: asText(row.provider_name),
+          review_category: asText(row.review_category),
+          failure_code: asText(row.failure_code),
+          recovery_attempts: asNumber(row.recovery_attempts),
+          recovery_next_at: asNumber(row.recovery_next_at),
+          recovery_last_error: asText(row.recovery_last_error),
+          recovery_exhausted: asBoolean(row.recovery_exhausted),
+          last_failure_reason: asText(row.last_failure_reason),
+        };
+      }),
+      active: (Array.isArray(recoveryRaw.active) ? recoveryRaw.active : []).map((item) => {
+        const row = asRecord(item);
+        return {
+          resource_id: asNumber(row.resource_id),
+          email: asText(row.email),
+          started_at: asNumber(row.started_at),
+          manual: asBoolean(row.manual),
+          status: asText(row.status),
+        };
+      }),
     },
     mailbox: {
       provider: asText(mailboxRaw.provider),
@@ -162,6 +225,13 @@ type AutoRegisterForm = {
   auto_register_failure_queue_mode: string;
   auto_register_failure_cooldown_seconds: number;
   auto_register_failure_max_retries: number;
+  auto_register_recovery_enabled: boolean;
+  auto_register_recovery_proxy_mode: string;
+  auto_register_recovery_proxy_value: string;
+  auto_register_recovery_otp_timeout_seconds: number;
+  auto_register_recovery_enable_2fa: boolean;
+  auto_register_recovery_max_attempts: number;
+  auto_register_recovery_cooldown_seconds: number;
 };
 
 const DEFAULT_FORM: AutoRegisterForm = {
@@ -178,6 +248,13 @@ const DEFAULT_FORM: AutoRegisterForm = {
   auto_register_failure_queue_mode: "tail",
   auto_register_failure_cooldown_seconds: 300,
   auto_register_failure_max_retries: 3,
+  auto_register_recovery_enabled: false,
+  auto_register_recovery_proxy_mode: "follow_platform",
+  auto_register_recovery_proxy_value: "",
+  auto_register_recovery_otp_timeout_seconds: 180,
+  auto_register_recovery_enable_2fa: true,
+  auto_register_recovery_max_attempts: 2,
+  auto_register_recovery_cooldown_seconds: 600,
 };
 
 function normalizeForm(config: unknown): AutoRegisterForm {
@@ -196,6 +273,13 @@ function normalizeForm(config: unknown): AutoRegisterForm {
     auto_register_failure_queue_mode: asText(data.auto_register_failure_queue_mode, "tail") || "tail",
     auto_register_failure_cooldown_seconds: asNumber(data.auto_register_failure_cooldown_seconds, 300),
     auto_register_failure_max_retries: asNumber(data.auto_register_failure_max_retries, 3),
+    auto_register_recovery_enabled: asBoolean(data.auto_register_recovery_enabled),
+    auto_register_recovery_proxy_mode: asText(data.auto_register_recovery_proxy_mode, "follow_platform") || "follow_platform",
+    auto_register_recovery_proxy_value: asText(data.auto_register_recovery_proxy_value),
+    auto_register_recovery_otp_timeout_seconds: asNumber(data.auto_register_recovery_otp_timeout_seconds, 180),
+    auto_register_recovery_enable_2fa: asBoolean(data.auto_register_recovery_enable_2fa),
+    auto_register_recovery_max_attempts: asNumber(data.auto_register_recovery_max_attempts, 2),
+    auto_register_recovery_cooldown_seconds: asNumber(data.auto_register_recovery_cooldown_seconds, 600),
   };
 }
 
@@ -363,6 +447,27 @@ export default function AutoRegisterPage() {
     }
   };
 
+  const triggerRecovery = async (resourceId: number, email: string) => {
+    if (!window.confirm(`对 ${email} 执行待复核登录恢复？\n\n将尝试：邮箱 OTP 重置密码/验证码登录/补设密码，并自动开启 2FA。`)) return;
+    setBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      const res = await apiFetch("/auto-register/recover", {
+        method: "POST",
+        body: JSON.stringify({ resource_id: resourceId }),
+      });
+      const response = asRecord(res);
+      applyStatus(response.status, false);
+      const result = asRecord(response);
+      setMessage(String(result.message || `已启动 ${email} 的登录恢复，请查看运行日志`));
+    } catch (exc) {
+      setError(exc instanceof Error ? exc.message : "启动邮箱恢复失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const resetRetries = async () => {
     if (!window.confirm("清空所有失败邮箱的重试计数与冷却状态？已成功账号不受影响。")) return;
     setBusy(true);
@@ -408,6 +513,9 @@ export default function AutoRegisterPage() {
   const activeTasks = Array.isArray(status?.active_tasks) ? status.active_tasks : [];
   const mailbox = status?.mailbox || {};
   const stats = status?.stats || {};
+  const recovery = status?.recovery || {};
+  const pendingRecovery = recovery.pending || [];
+  const activeRecovery = recovery.active || [];
   const serviceStatus = String(status?.status || "stopped");
   const running = Boolean(status?.running || serviceStatus === "running" || serviceStatus === "waiting");
 
@@ -690,6 +798,171 @@ export default function AutoRegisterPage() {
               <Button variant="outline" size="sm" onClick={() => saveConfig(true)} disabled={busy}>
                 <Play className="mr-1.5 h-3.5 w-3.5" />保存并启动
               </Button>
+            </div>
+          </section>
+
+          <section className="rounded-xl border border-[var(--border)] bg-[var(--bg-card)] p-5">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-[var(--text-primary)]">待复核邮箱登录恢复</h2>
+                <p className="mt-1 text-xs leading-5 text-[var(--text-muted)]">
+                  针对 pending_review 且可登录恢复的邮箱，绕过新注册流程，直接使用邮箱验证码尝试：重置密码登录 / 免密 OTP 登录 / 补设密码。成功后自动保存账号与 2FA，并把邮箱绑定到新账号。
+                </p>
+              </div>
+              <span className="rounded-full border border-[var(--border)] px-2 py-0.5 text-[11px] text-[var(--text-muted)]">
+                待恢复 {recovery.pending_count ?? pendingRecovery.length}
+              </span>
+            </div>
+            <div className="mt-4 grid gap-4 sm:grid-cols-2">
+              <label className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border)] px-3 py-2.5 sm:col-span-2">
+                <span>
+                  <span className="block text-sm font-medium text-[var(--text-primary)]">启用自动登录恢复</span>
+                  <span className="mt-0.5 block text-xs text-[var(--text-muted)]">
+                    自动注册没有可用新邮箱时，自动挑选待复核邮箱执行登录恢复
+                  </span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={form.auto_register_recovery_enabled}
+                  onChange={(e) => update("auto_register_recovery_enabled", e.target.checked)}
+                  className="h-5 w-5 accent-[var(--accent)]"
+                />
+              </label>
+              <label className="block text-xs text-[var(--text-muted)]">
+                恢复代理
+                <select
+                  value={form.auto_register_recovery_proxy_mode}
+                  onChange={(e) => update("auto_register_recovery_proxy_mode", e.target.value)}
+                  className="control-surface mt-1 w-full"
+                >
+                  <option value="follow_platform">跟随注册代理</option>
+                  <option value="direct">直连</option>
+                  <option value="front_proxy">前置代理（系统设置）</option>
+                  <option value="manual">手动填写代理</option>
+                </select>
+              </label>
+              {form.auto_register_recovery_proxy_mode === "manual" ? (
+                <label className="block text-xs text-[var(--text-muted)]">
+                  手动恢复代理地址
+                  <input
+                    value={form.auto_register_recovery_proxy_value}
+                    onChange={(e) => update("auto_register_recovery_proxy_value", e.target.value)}
+                    placeholder="socks5://user:pass@host:port"
+                    className="control-surface mt-1 w-full font-mono text-xs"
+                  />
+                </label>
+              ) : (
+                <div className="rounded-xl border border-[var(--border)] px-3 py-2 text-xs text-[var(--text-muted)]">
+                  恢复流程会按此处选择的代理执行协议登录与 Sentinel 验证。
+                </div>
+              )}
+              <label className="block text-xs text-[var(--text-muted)]">
+                邮箱验证码等待超时（秒）
+                <input
+                  type="number"
+                  min={30}
+                  max={1800}
+                  value={form.auto_register_recovery_otp_timeout_seconds}
+                  onChange={(e) => update("auto_register_recovery_otp_timeout_seconds", Number(e.target.value || 180))}
+                  className="control-surface mt-1 w-full"
+                />
+              </label>
+              <label className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border)] px-3 py-2.5">
+                <span>
+                  <span className="block text-sm font-medium text-[var(--text-primary)]">恢复成功后开启 2FA</span>
+                  <span className="mt-0.5 block text-xs text-[var(--text-muted)]">使用 TOTP 绑定并保存密钥</span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={form.auto_register_recovery_enable_2fa}
+                  onChange={(e) => update("auto_register_recovery_enable_2fa", e.target.checked)}
+                  className="h-5 w-5 accent-[var(--accent)]"
+                />
+              </label>
+              <label className="block text-xs text-[var(--text-muted)]">
+                最大恢复尝试次数
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={form.auto_register_recovery_max_attempts}
+                  onChange={(e) => update("auto_register_recovery_max_attempts", Number(e.target.value || 1))}
+                  className="control-surface mt-1 w-full"
+                />
+              </label>
+              <label className="block text-xs text-[var(--text-muted)]">
+                恢复失败冷却（秒）
+                <input
+                  type="number"
+                  min={0}
+                  max={86400}
+                  value={form.auto_register_recovery_cooldown_seconds}
+                  onChange={(e) => update("auto_register_recovery_cooldown_seconds", Number(e.target.value || 0))}
+                  className="control-surface mt-1 w-full"
+                />
+              </label>
+            </div>
+
+            <div className="mt-4 flex flex-wrap gap-2 text-[11px] text-[var(--text-muted)]">
+              <span className="rounded border border-[var(--border)] px-2 py-1">累计恢复成功 {stats.recovered ?? 0}</span>
+              <span className="rounded border border-[var(--border)] px-2 py-1">累计恢复失败 {stats.recovery_failed ?? 0}</span>
+              <span className="rounded border border-[var(--border)] px-2 py-1">当前恢复中 {activeRecovery.length}</span>
+            </div>
+
+            {activeRecovery.length > 0 ? (
+              <div className="mt-3 space-y-2">
+                {activeRecovery.map((item) => (
+                  <div key={item.resource_id} className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs">
+                    <span className="truncate text-amber-500">正在恢复: {item.email}</span>
+                    <span className="shrink-0 text-[10px] text-[var(--text-muted)]">resource #{item.resource_id}</span>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+
+            <div className="mt-4">
+              <div className="mb-2 flex items-center justify-between">
+                <span className="text-xs font-medium text-[var(--text-primary)]">待复核可恢复邮箱</span>
+                <span className="text-[11px] text-[var(--text-muted)]">建议先单个测试确认流程成功，再开启自动恢复</span>
+              </div>
+              {pendingRecovery.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-[var(--border)] px-3 py-3 text-xs text-[var(--text-muted)]">
+                  当前没有待复核可恢复邮箱
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {pendingRecovery.map((item) => {
+                    const isActive = activeRecovery.some((row) => row.resource_id === item.resource_id);
+                    const nextAt = Number(item.recovery_next_at || 0);
+                    const cooling = nextAt > Date.now() / 1000;
+                    return (
+                      <div key={item.resource_id} className="rounded-lg border border-[var(--border)] px-3 py-2 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="truncate font-medium text-[var(--text-primary)]">{item.email}</div>
+                            <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
+                              失败码: {item.failure_code || item.review_category || "-"} · 已尝试 {item.recovery_attempts ?? 0} 次
+                              {item.recovery_exhausted ? " · 已耗尽" : ""}
+                              {cooling ? ` · 冷却至 ${new Date(nextAt * 1000).toLocaleTimeString()}` : ""}
+                            </div>
+                          </div>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={busy || isActive || Boolean(item.recovery_exhausted)}
+                            onClick={() => void triggerRecovery(item.resource_id, item.email)}
+                          >
+                            {isActive ? "恢复中..." : item.recovery_exhausted ? "已耗尽" : "登录恢复"}
+                          </Button>
+                        </div>
+                        {item.recovery_last_error ? (
+                          <div className="mt-1 truncate text-[10px] text-[var(--text-muted)]">上次错误: {item.recovery_last_error}</div>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </section>
         </div>

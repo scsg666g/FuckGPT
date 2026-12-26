@@ -19,6 +19,13 @@ DEFAULTS: dict[str, str] = {
     "auto_register_failure_queue_mode": "tail",
     "auto_register_failure_cooldown_seconds": "300",
     "auto_register_failure_max_retries": "3",
+    "auto_register_recovery_enabled": "false",
+    "auto_register_recovery_proxy_mode": "follow_platform",
+    "auto_register_recovery_proxy_value": "",
+    "auto_register_recovery_otp_timeout_seconds": "180",
+    "auto_register_recovery_enable_2fa": "true",
+    "auto_register_recovery_max_attempts": "2",
+    "auto_register_recovery_cooldown_seconds": "600",
 }
 
 SETTING_KEYS = frozenset(DEFAULTS)
@@ -59,6 +66,9 @@ def normalize_auto_register_config(values: dict[str, Any]) -> dict[str, Any]:
     queue_mode = str(merged["auto_register_failure_queue_mode"] or "tail").strip().lower()
     if queue_mode not in {"tail", "fallback"}:
         queue_mode = "tail"
+    recovery_proxy_mode = str(merged["auto_register_recovery_proxy_mode"] or "follow_platform").strip().lower()
+    if recovery_proxy_mode not in {"follow_platform", "direct", "front_proxy", "manual", "proxy_service"}:
+        recovery_proxy_mode = "follow_platform"
     return {
         "auto_register_enabled": enabled,
         "auto_register_executor": executor,
@@ -76,6 +86,19 @@ def normalize_auto_register_config(values: dict[str, Any]) -> dict[str, Any]:
         ),
         "auto_register_failure_max_retries": _bounded_int(
             merged["auto_register_failure_max_retries"], 3, 1, 20
+        ),
+        "auto_register_recovery_enabled": _truthy(merged["auto_register_recovery_enabled"]),
+        "auto_register_recovery_proxy_mode": recovery_proxy_mode,
+        "auto_register_recovery_proxy_value": str(merged["auto_register_recovery_proxy_value"] or "").strip(),
+        "auto_register_recovery_otp_timeout_seconds": _bounded_int(
+            merged["auto_register_recovery_otp_timeout_seconds"], 180, 30, 1800
+        ),
+        "auto_register_recovery_enable_2fa": _truthy(merged["auto_register_recovery_enable_2fa"]),
+        "auto_register_recovery_max_attempts": _bounded_int(
+            merged["auto_register_recovery_max_attempts"], 2, 1, 10
+        ),
+        "auto_register_recovery_cooldown_seconds": _bounded_int(
+            merged["auto_register_recovery_cooldown_seconds"], 600, 0, 86400
         ),
     }
 

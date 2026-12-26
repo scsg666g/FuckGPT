@@ -25,10 +25,21 @@ class AutoRegisterConfigRequest(BaseModel):
     auto_register_failure_queue_mode: Optional[str] = None
     auto_register_failure_cooldown_seconds: Optional[int] = Field(default=None, ge=0, le=86400)
     auto_register_failure_max_retries: Optional[int] = Field(default=None, ge=1, le=20)
+    auto_register_recovery_enabled: Optional[bool] = None
+    auto_register_recovery_proxy_mode: Optional[str] = None
+    auto_register_recovery_proxy_value: Optional[str] = None
+    auto_register_recovery_otp_timeout_seconds: Optional[int] = Field(default=None, ge=30, le=1800)
+    auto_register_recovery_enable_2fa: Optional[bool] = None
+    auto_register_recovery_max_attempts: Optional[int] = Field(default=None, ge=1, le=10)
+    auto_register_recovery_cooldown_seconds: Optional[int] = Field(default=None, ge=0, le=86400)
 
 
 class ResetRetriesRequest(BaseModel):
     email: str = ""
+
+
+class RecoverMailboxRequest(BaseModel):
+    resource_id: int = Field(ge=1)
 
 
 @router.get("/status")
@@ -64,3 +75,9 @@ def stop_auto_register():
 @router.post("/reset-retries")
 def reset_auto_register_retries(body: ResetRetriesRequest | None = None):
     return auto_register_service.reset_retry_states((body.email if body else "") or "")
+
+
+@router.post("/recover")
+def trigger_pending_mailbox_recovery(body: RecoverMailboxRequest):
+    result = auto_register_service.start_recovery(int(body.resource_id), manual=True)
+    return {**result, "status": auto_register_service.snapshot()}
