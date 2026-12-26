@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from core.config_store import config_store
 from core.account_check_settings import DEFAULTS as ACCOUNT_CHECK_DEFAULTS, SETTING_KEYS as ACCOUNT_CHECK_SETTING_KEYS
+from core.auto_register_settings import DEFAULTS as AUTO_REGISTER_DEFAULTS, SETTING_KEYS as AUTO_REGISTER_SETTING_KEYS
 from core.mailbox_retry_settings import DEFAULTS as MAILBOX_RETRY_DEFAULTS, SETTING_KEYS as MAILBOX_RETRY_SETTING_KEYS
 from infrastructure.provider_definitions_repository import ProviderDefinitionsRepository
 
@@ -14,6 +15,7 @@ class ConfigRepository:
         "registration_mail_code_timeout_seconds",
         "front_proxy_url",
         *MAILBOX_RETRY_SETTING_KEYS,
+        *AUTO_REGISTER_SETTING_KEYS,
         "cpa_api_url", "cpa_api_key",
         "team_manager_url", "team_manager_key",
     } | set(ACCOUNT_CHECK_SETTING_KEYS)
@@ -32,7 +34,7 @@ class ConfigRepository:
         return keys
 
     def get_flat(self) -> dict[str, str]:
-        data = {**MAILBOX_RETRY_DEFAULTS, **ACCOUNT_CHECK_DEFAULTS, **config_store.get_all()}
+        data = {**MAILBOX_RETRY_DEFAULTS, **ACCOUNT_CHECK_DEFAULTS, **AUTO_REGISTER_DEFAULTS, **config_store.get_all()}
         allowed = self.get_allowed_keys()
         return {
             key: str(value or "")

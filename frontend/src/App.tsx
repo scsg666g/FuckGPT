@@ -33,6 +33,7 @@ import {
   Menu,
   X,
   MessagesSquare,
+  Bot,
 } from "lucide-react";
 
 const Accounts = lazy(() => import("@/pages/Accounts"));
@@ -41,6 +42,7 @@ const TaskHistory = lazy(() => import("@/pages/TaskHistory"));
 const Workflows = lazy(() => import("@/pages/Workflows"));
 const SettingsPage = lazy(() => import("@/pages/SettingsPage"));
 const KakaoPipeline = lazy(() => import("@/pages/KakaoPipeline"));
+const AutoRegisterPage = lazy(() => import("@/pages/AutoRegisterPage"));
 
 type NavItem = {
   path: string;
@@ -65,13 +67,14 @@ const NAV_ITEMS: NavItem[] = [
   { path: "/kakao-pipeline", label: "Kakao 流水线", icon: ScanLine },
   { path: "/mailboxes", labelKey: "nav.mailboxResources", icon: Mail },
   { path: "/tasks", labelKey: "nav.tasks", icon: ListChecks },
+  { path: "/auto-register", label: "自动注册", icon: Bot },
   { path: "/workflows", labelKey: "nav.workflows", icon: GitBranch },
   { path: "/settings", labelKey: "nav.settings", icon: SettingsIcon },
 ];
 
 const NAV_GROUPS = [
   { title: "nav.workspace", paths: ["/", "/accounts/chatgpt", "/mailboxes"] },
-  { title: "nav.activity", paths: ["/tasks", "/workflows", "/kakao-pipeline"] },
+  { title: "nav.activity", paths: ["/tasks", "/auto-register", "/workflows", "/kakao-pipeline"] },
   { title: "nav.system", paths: ["/settings"] },
 ] as const;
 
@@ -233,6 +236,7 @@ function Shell({
                 <Route path="/kakao-pipeline" element={<KakaoPipeline />} />
                 <Route path="/mailboxes" element={<MailboxResources />} />
                 <Route path="/tasks" element={<TaskHistory />} />
+                <Route path="/auto-register" element={<AutoRegisterPage />} />
                 <Route path="/workflows" element={<Workflows />} />
                 <Route
                   path="/settings"

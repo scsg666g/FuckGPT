@@ -187,6 +187,7 @@ def _create_api_mailbox(extra: dict, proxy: str | None) -> BaseMailbox:
         poll_interval=extra.get("api_mailbox_poll_interval", 3),
         request_timeout=extra.get("api_mailbox_request_timeout", 15),
         proxy=proxy,
+        preferred_email=str(extra.get("api_mailbox_selected_email") or ""),
     )
 
 

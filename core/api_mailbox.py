@@ -279,18 +279,20 @@ class ApiMailboxPool(BaseMailbox):
         request_timeout: float | str = 15,
         proxy: str | None = None,
         session: requests.Session | None = None,
+        preferred_email: str = "",
     ):
         self.pool_text = str(pool_text or "")
         self.pool_file = str(pool_file or "").strip()
         self.state_file = Path(state_file or DEFAULT_STATE_FILE)
         self.allow_reuse = bool(allow_reuse)
+        self.preferred_email = str(preferred_email or "").strip().lower()
         self.poll_interval = max(0.0, float(3 if poll_interval in (None, "") else poll_interval))
         self.request_timeout = max(1.0, float(15 if request_timeout in (None, "") else request_timeout))
         self.proxy = {"http": proxy, "https": proxy} if proxy else None
         self.session = session or requests.Session()
 
     @classmethod
-    def from_config(cls, config: dict) -> "ApiMailboxPool":
+    def from_config(cls, config: dict, *, preferred_email: str = "") -> "ApiMailboxPool":
         return cls(
             pool_text=config.get("api_mailbox_pool_text", ""),
             pool_file=config.get("api_mailbox_pool_file", ""),
@@ -299,6 +301,7 @@ class ApiMailboxPool(BaseMailbox):
             poll_interval=config.get("api_mailbox_poll_interval", 3),
             request_timeout=config.get("api_mailbox_request_timeout", 15),
             proxy=config.get("proxy") or config.get("mailbox_proxy") or None,
+            preferred_email=preferred_email or config.get("api_mailbox_selected_email", ""),
         )
 
     def _pool_file_path(self) -> Path:
@@ -379,6 +382,16 @@ class ApiMailboxPool(BaseMailbox):
             for identifier in lifecycle.allocated_identifiers(provider_name="api_mailbox")
             if "@" in str(identifier or "")
         }
+        preferred = str(self.preferred_email or "").strip().lower()
+        if preferred:
+            entry = next((item for item in entries if item.key == preferred), None)
+            if entry is None:
+                raise RuntimeError(f"API 邮箱池未找到指定邮箱: {preferred}")
+            if entry.key in unavailable:
+                raise RuntimeError(f"指定邮箱当前不可用: {entry.email or preferred}")
+            if allocated_groups and alias_group_key(entry.key) in allocated_groups:
+                raise RuntimeError(f"指定邮箱所在收件箱正在被其他任务占用: {entry.email or preferred}")
+            return entry
         for entry in entries:
             if entry.key in unavailable:
                 continue

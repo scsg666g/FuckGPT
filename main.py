@@ -71,6 +71,7 @@ if False:  # pragma: no cover
 
 from api.account_checks import router as account_checks_router
 from api.accounts import router as accounts_router
+from api.auto_register import router as auto_register_router
 from api.actions import router as actions_router
 from api.auth import router as auth_router
 from api.config import router as config_router
@@ -116,7 +117,12 @@ async def lifespan(app: FastAPI):
     kakao_pipeline_reconciler.start()
     from core.lifecycle import lifecycle_manager
     lifecycle_manager.start()
+    from core.auto_register_settings import get_auto_register_config
+    from services.auto_register import auto_register_service
+    if get_auto_register_config().get("auto_register_enabled"):
+        auto_register_service.start()
     yield
+    auto_register_service.stop()
     from core.kaikaimail_auto import auto_run
     auto_run.stop(shutdown=True)
     from core.lifecycle import lifecycle_manager as _lifecycle_manager
@@ -144,6 +150,7 @@ app.add_middleware(
 )
 
 app.include_router(accounts_router, prefix="/api")
+app.include_router(auto_register_router, prefix="/api")
 app.include_router(account_checks_router, prefix="/api")
 app.include_router(actions_router, prefix="/api")
 app.include_router(kakao_pipeline_router, prefix="/api")
