@@ -204,6 +204,26 @@ def test_api_mailbox_ignores_baseline_code_and_returns_new_code(tmp_path):
     assert session.calls[0][0] == "https://mail.example/api/code?token=secret"
 
 
+def test_api_mailbox_settle_waits_for_latest_code(tmp_path):
+    session = FakeSession([
+        {"data": {"verification_code": "222222"}},
+        {"data": {"verification_code": "333333"}},
+    ])
+    mailbox = ApiMailboxPool(
+        pool_text="user@example.com----https://mail.example/api/code?token=secret",
+        state_file=str(tmp_path / "state.json"),
+        poll_interval=0.01,
+        otp_settle_seconds=0.05,
+        session=session,
+    )
+    account = mailbox.get_email()
+
+    code = mailbox.wait_for_code(account, timeout=1)
+
+    assert code == "333333"
+    assert len(session.calls) >= 3
+
+
 def test_api_mailbox_extracts_labelled_plain_text_without_using_email_digits(tmp_path):
     session = FakeSession([
         "email=user927958@example.com; verification code: 482615",

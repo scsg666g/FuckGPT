@@ -277,6 +277,7 @@ class ApiMailboxPool(BaseMailbox):
         allow_reuse: bool = False,
         poll_interval: float | str = 3,
         request_timeout: float | str = 15,
+        otp_settle_seconds: float | str = 3,
         proxy: str | None = None,
         session: requests.Session | None = None,
         preferred_email: str = "",
@@ -288,6 +289,10 @@ class ApiMailboxPool(BaseMailbox):
         self.preferred_email = str(preferred_email or "").strip().lower()
         self.poll_interval = max(0.0, float(3 if poll_interval in (None, "") else poll_interval))
         self.request_timeout = max(1.0, float(15 if request_timeout in (None, "") else request_timeout))
+        self.otp_settle_seconds = max(
+            0.0,
+            float(3 if otp_settle_seconds in (None, "") else otp_settle_seconds),
+        )
         self.proxy = {"http": proxy, "https": proxy} if proxy else None
         self.session = session or requests.Session()
 
@@ -300,6 +305,7 @@ class ApiMailboxPool(BaseMailbox):
             allow_reuse=_truthy(config.get("api_mailbox_allow_reuse")),
             poll_interval=config.get("api_mailbox_poll_interval", 3),
             request_timeout=config.get("api_mailbox_request_timeout", 15),
+            otp_settle_seconds=config.get("api_mailbox_otp_settle_seconds", 3),
             proxy=config.get("proxy") or config.get("mailbox_proxy") or None,
             preferred_email=preferred_email or config.get("api_mailbox_selected_email", ""),
         )
@@ -715,27 +721,38 @@ class ApiMailboxPool(BaseMailbox):
         seen = set(before_ids or set())
         deadline = time.monotonic() + timeout
         last_error = ""
+        settle = self.otp_settle_seconds if self.poll_interval > 0 else 0.0
+        candidate_code = ""
+        candidate_since = 0.0
         while time.monotonic() < deadline:
             self.raise_if_cancelled()
             try:
                 payload, raw = self._request(entry)
                 if not self._has_mail_content(payload, raw):
                     seen.update(self._signatures(payload, raw))
-                    if self.poll_interval > 0:
-                        self._sleep_interruptibly(self.poll_interval)
-                    continue
-                code = self._extract_code(payload, raw, code_pattern=code_pattern)
-                signatures = self._signatures(payload, raw)
-                code_signature = f"code:{code}" if code else ""
-                if code and code_signature not in seen:
-                    return code
-                seen.update(signatures)
+                else:
+                    code = self._extract_code(payload, raw, code_pattern=code_pattern)
+                    signatures = self._signatures(payload, raw)
+                    code_signature = f"code:{code}" if code else ""
+                    if code and code_signature not in seen:
+                        now = time.monotonic()
+                        if not candidate_code or candidate_code != code:
+                            candidate_code = code
+                            candidate_since = now
+                        if settle <= 0 or now - candidate_since >= settle:
+                            return candidate_code
+                    else:
+                        seen.update(signatures)
             except Exception as exc:
                 if getattr(exc, "mailbox_invalid", False):
                     raise
                 last_error = str(exc).strip() or exc.__class__.__name__
+            if candidate_code and time.monotonic() >= deadline:
+                return candidate_code
             if self.poll_interval > 0:
                 self._sleep_interruptibly(self.poll_interval)
+        if candidate_code:
+            return candidate_code
         suffix = f"，最后错误: {last_error}" if last_error else ""
         raise MailboxCodeTimeout(f"等待 API 邮箱验证码超时 ({timeout}s){suffix}")
 

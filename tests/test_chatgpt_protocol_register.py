@@ -2147,6 +2147,138 @@ def test_auth_asset_cache_reuses_and_sanitizes_headers(monkeypatch, tmp_path):
     assert route2.fulfilled[-1]["body"] == b"console.log(1);"
 
 
+def test_wait_and_validate_otp_resends_and_retries_wrong_code(monkeypatch):
+    from platforms.chatgpt import protocol_register as pr
+
+    class _Cookies:
+        def get(self, _key):
+            return None
+
+    class _Session:
+        cookies = _Cookies()
+
+    codes = iter(["111111", "222222"])
+    refreshes = []
+    resends = []
+
+    def otp_callback():
+        return next(codes)
+
+    otp_callback.refresh_before_ids = lambda: refreshes.append(1)
+
+    worker = ChatGPTProtocolRegister(
+        session=_Session(),
+        sentinel_runtime=False,
+        otp_callback=otp_callback,
+    )
+
+    calls = []
+
+    def fake_validate(code, referer=""):
+        calls.append((code, referer))
+        if code == "111111":
+            raise RuntimeError(
+                "邮箱验证码校验失败: wrong_email_otp_code: Wrong code."
+            )
+        return {"continue_url": "/about-you"}
+
+    worker._validate_otp = fake_validate
+    worker._resend_otp = lambda url="": resends.append(url)
+    monkeypatch.setattr(pr.time, "sleep", lambda _seconds: None)
+
+    result = worker._wait_and_validate_otp(
+        "https://auth.openai.com/email-verification?auth_page=abc"
+    )
+
+    assert result == {"continue_url": "/about-you"}
+    assert calls == [
+        ("111111", "https://auth.openai.com/email-verification?auth_page=abc"),
+        ("222222", "https://auth.openai.com/email-verification?auth_page=abc"),
+    ]
+    assert refreshes == [1]
+    assert resends == ["https://auth.openai.com/email-verification?auth_page=abc"]
+
+
+def test_run_skips_create_account_when_otp_returns_external_url(monkeypatch):
+    class _Cookies:
+        def get(self, _key):
+            return None
+
+    class _Response:
+        def __init__(self, url, payload=None, status_code=200):
+            self.url = url
+            self.payload = payload or {}
+            self.status_code = status_code
+            self.text = json.dumps(self.payload)
+
+        def json(self):
+            return self.payload
+
+    class _Session:
+        def __init__(self):
+            self.cookies = _Cookies()
+            self.gets = []
+            self.posts = []
+
+        def get(self, url, **kwargs):
+            self.gets.append(url)
+            return _Response(url, {})
+
+        def post(self, url, **kwargs):
+            self.posts.append((url, kwargs))
+            raise AssertionError("create_account must not be called for external_url")
+
+        def close(self):
+            pass
+
+    session = _Session()
+    worker = ChatGPTProtocolRegister(
+        session=session,
+        sentinel_runtime=False,
+        otp_callback=lambda: "123456",
+    )
+    monkeypatch.setattr(
+        worker,
+        "_initialize_signup",
+        lambda email, browser_runtime=None: "https://auth.openai.com/create-account/password?auth_page=abc",
+    )
+    monkeypatch.setattr(
+        worker,
+        "_prepare_password_registration",
+        lambda email, password, referer: "https://auth.openai.com/email-verification?auth_page=abc",
+    )
+    monkeypatch.setattr(
+        worker,
+        "_wait_and_validate_otp",
+        lambda otp_page_url: {
+            "page": {
+                "type": "external_url",
+                "payload": {
+                    "url": "https://chatgpt.com/api/auth/callback/openai?code=ok"
+                },
+            }
+        },
+    )
+    monkeypatch.setattr(
+        worker,
+        "_session_result",
+        lambda email, password, browser_runtime=None: {
+            "email": email,
+            "password": password,
+            "access_token": "token-ok",
+        },
+    )
+
+    result = worker.run(email="new@example.com", password="Password123!")
+
+    assert result["access_token"] == "token-ok"
+    assert session.posts == []
+    assert any(
+        url == "https://chatgpt.com/api/auth/callback/openai?code=ok"
+        for url in session.gets
+    )
+
+
 def test_oauth_callback_cookie_parser_and_telemetry_block():
     from platforms.chatgpt import protocol_register as pr
 

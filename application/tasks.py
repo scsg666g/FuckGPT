@@ -2320,8 +2320,15 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
             )
             provider_name = str(extra.get("mail_provider") or "").strip()
             lifecycle = MailboxAllocationLifecycle()
-            attempts = 1 if auto_single_attempt else (
-                proxy_policy.replace_max_attempts if platform_proxy_mode == PROXY_MODE_PROXY_SERVICE else 1
+            configured_proxy_attempts = (
+                proxy_policy.replace_max_attempts
+                if platform_proxy_mode == PROXY_MODE_PROXY_SERVICE
+                else 1
+            )
+            attempts = (
+                min(max(int(configured_proxy_attempts or 1), 1), 3)
+                if auto_single_attempt
+                else max(int(configured_proxy_attempts or 1), 1)
             )
             account = None
             max_mailbox_rounds = 1 if auto_single_attempt else max(retry_limit * 50, 50)
@@ -2427,7 +2434,7 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                         retryable_network = (
                             platform_proxy_mode == PROXY_MODE_PROXY_SERVICE
                             and proxy_attempt < attempts
-                            and is_retryable_network_error(exc)
+                            and (is_retryable_network_error(exc) or transient_mailbox)
                         )
                         round_count_failure = not (retryable_network or transient_mailbox)
                         platform_allocation = MailboxAllocationLifecycle.allocation_id_from_platform(platform)
@@ -2445,12 +2452,8 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                                     platform_allocation,
                                     outcome=ALLOCATION_CODE_TIMEOUT,
                                     reason=str(getattr(platform, "mailbox_code_timeout", "")),
-                                    retry_limit=auto_release_retry_limit if auto_single_attempt else 1,
-                                    cooldown_seconds=(
-                                        auto_failure_cooldown
-                                        if auto_single_attempt and auto_failure_cooldown is not None
-                                        else 0
-                                    ),
+                                    retry_limit=1,
+                                    cooldown_seconds=0,
                                 )
                                 round_invalid_auth_step = True
                             elif retryable_network or transient_mailbox:
@@ -2473,21 +2476,12 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                                     # 已提交过密码/验证码、已创建账号但 session
                                     # 未取回，或邮箱被服务商撤销：首次即进入待复核，
                                     # 避免重复消耗流量。
-                                    if round_mailbox_invalid and not auto_single_attempt:
-                                        release_retry_limit = 1
-                                        release_cooldown = 0
-                                    elif auto_single_attempt:
-                                        release_retry_limit = auto_release_retry_limit
-                                        release_cooldown = auto_failure_cooldown or 0
-                                    else:
-                                        release_retry_limit = 1
-                                        release_cooldown = 0
                                     lifecycle.release(
                                         platform_allocation,
                                         outcome=ALLOCATION_FAILED,
                                         reason=round_failure or "invalid_auth_step",
-                                        retry_limit=release_retry_limit,
-                                        cooldown_seconds=release_cooldown,
+                                        retry_limit=1,
+                                        cooldown_seconds=0,
                                     )
                                 elif round_account_creation_failed:
                                     # 域名被拒通常不可恢复，2 次失败后归档为已废弃。
@@ -2524,8 +2518,13 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                             proxy_lease.report_failure()
                             proxy_lease.release()
                             proxy_lease = None
+                        retry_reason = (
+                            "授权页临时验证失败"
+                            if transient_mailbox and not is_retryable_network_error(exc)
+                            else "代理网络异常"
+                        )
                         logger.log(
-                            f"代理网络异常，关闭当前注册实例并换 IP 重试 "
+                            f"{retry_reason}，关闭当前注册实例并换 IP 重试 "
                             f"({proxy_attempt + 1}/{attempts}): {exc}",
                             level="warning",
                         )
