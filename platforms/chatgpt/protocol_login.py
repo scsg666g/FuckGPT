@@ -275,6 +275,7 @@ class ChatGPTProtocolLogin(ChatGPTProtocolRegister):
         enable_2fa: bool = False,
         otp_callback=None,
         close_sentinel: bool = True,
+        on_credentials=None,
     ) -> dict:
         email = str(email or "").strip()
         password = str(password or "")
@@ -462,6 +463,11 @@ class ChatGPTProtocolLogin(ChatGPTProtocolRegister):
             result = self._session_result(email, password, self._browser_runtime())
             result["registration_auth_mode"] = auth_mode or ("password_totp" if mfa_used else "password" if password_used else "email_otp")
             self.log("协议登录成功并获取新的 session")
+            if callable(on_credentials):
+                try:
+                    on_credentials({**result})
+                except Exception as exc:
+                    self.log(f"登录凭证检查点保存失败: {str(exc)[:160]}")
             if secret:
                 result["totp_enabled"] = True
                 result["mfa_enabled"] = True
@@ -866,6 +872,7 @@ def perform_chatgpt_protocol_relogin(
     otp_callback=None,
     cancel_check=None,
     log_fn=None,
+    on_credentials=None,
 ) -> dict:
     worker = ChatGPTProtocolLogin(
         proxy=proxy,
@@ -882,6 +889,7 @@ def perform_chatgpt_protocol_relogin(
             totp_pending=totp_pending,
             enable_2fa=enable_2fa,
             otp_callback=otp_callback,
+            on_credentials=on_credentials,
         )
     finally:
         try:

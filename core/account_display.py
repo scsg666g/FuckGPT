@@ -242,15 +242,28 @@ def build_account_display_summary(
     sections.extend(generic_sections)
 
     warnings: list[dict[str, Any]] = []
+    check_error_text = _text(overview.get("check_error") or overview.get("last_error"))
+    credential_error_markers = ("token_revoked", "凭证", "认证失败", "需要重新登录")
     if validity_status == "deactivated" or lifecycle_status == "deactivated":
         warnings.append({"key": "deactivated", "tone": "danger", "message": "账号已被 OpenAI 停用/封号"})
     elif validity_status == "invalid" or lifecycle_status == "invalid":
-        warnings.append({"key": "invalid", "tone": "danger", "message": "账号当前检测为失效"})
+        if any(marker in check_error_text for marker in credential_error_markers):
+            warnings.append(
+                {
+                    "key": "credential_invalid",
+                    "tone": "warning",
+                    "message": "登录凭证已失效，需要重新登录（账号本身不一定失效）",
+                }
+            )
+        else:
+            warnings.append({"key": "invalid", "tone": "danger", "message": "账号当前检测为失效"})
     if validity_status == "unknown":
         warnings.append({"key": "unknown_validity", "tone": "warning", "message": "尚未完成有效性检测"})
     if overview.get("quota_note"):
         warnings.append({"key": "quota_note", "tone": "warning", "message": _text(overview.get("quota_note"))})
-    if overview.get("check_error"):
+    if overview.get("check_error") and not any(
+        marker in check_error_text for marker in credential_error_markers
+    ):
         warnings.append({"key": "check_error", "tone": "danger", "message": _text(overview.get("check_error"))})
 
     badges = [

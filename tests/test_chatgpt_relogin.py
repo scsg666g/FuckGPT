@@ -832,3 +832,76 @@ def test_relogin_batch_executes_reset_password_action(monkeypatch):
     assert calls[0]["action_id"] == "reset_password"
     assert logger.result_data["success"] == 1
     assert any("批量重置密码" in str(item[1]) for item in logger.events)
+
+
+def test_relogin_checkpoint_saves_credentials_immediately(monkeypatch):
+    from sqlmodel import select
+
+    from core.base_platform import RegisterConfig
+    from core.db import AccountAuthCredentialModel
+    from platforms.chatgpt.plugin import ChatGPTPlatform
+
+    email = "checkpoint-relogin@example.com"
+    saved = save_account(
+        Account(
+            platform="chatgpt",
+            email=email,
+            password="Secret123!",
+            token="old-token",
+            extra={"access_token": "old-token", "account_id": "acct-checkpoint"},
+        )
+    )
+    account_id = int(saved.id or 0)
+    account = Account(
+        platform="chatgpt",
+        email=email,
+        password="Secret123!",
+        token="old-token",
+        extra={"access_token": "old-token", "account_id": "acct-checkpoint"},
+    )
+    account.id = account_id
+    checkpoint_seen = {}
+
+    def fake_relogin(**kwargs):
+        callback = kwargs.get("on_credentials")
+        assert callable(callback)
+        callback(
+            {
+                "access_token": "checkpoint-token",
+                "session_token": "checkpoint-session",
+                "account_id": "acct-checkpoint",
+                "profile": {"email": email},
+                "registration_auth_mode": "password_totp",
+            }
+        )
+        with Session(engine) as session:
+            credentials = {
+                row.key: row.value
+                for row in session.exec(
+                    select(AccountAuthCredentialModel).where(
+                        AccountAuthCredentialModel.account_id == account_id
+                    )
+                ).all()
+            }
+            checkpoint_seen.update(credentials)
+        return {
+            "access_token": "checkpoint-token",
+            "session_token": "checkpoint-session",
+            "account_id": "acct-checkpoint",
+            "profile": {"email": email},
+            "registration_auth_mode": "password_totp",
+            "checked_at": "2026-12-26T09:00:00Z",
+            "last_login_at": "2026-12-26T09:00:00Z",
+            "last_login_status": "succeeded",
+        }
+
+    monkeypatch.setattr(
+        "platforms.chatgpt.relogin.perform_chatgpt_relogin",
+        fake_relogin,
+    )
+    platform = ChatGPTPlatform(config=RegisterConfig(extra={"disable_proxy_pool": True}))
+    result = platform.execute_action("relogin", account, {"browser_mode": "headless"})
+    assert result["ok"] is True
+    assert checkpoint_seen["access_token"] == "checkpoint-token"
+    assert checkpoint_seen["session_token"] == "checkpoint-session"
+    assert checkpoint_seen["access_token_previous"] == "old-token"

@@ -153,6 +153,7 @@ def perform_chatgpt_relogin(
     totp_pending: dict | None = None,
     enable_2fa: bool = False,
     login_mode: str = "auto",
+    on_credentials: Callable[[dict], None] | None = None,
 ) -> dict:
     """Log into one existing account and return validated replacement data."""
     if not str(email or "").strip():
@@ -180,6 +181,7 @@ def perform_chatgpt_relogin(
                 otp_callback=otp_callback,
                 cancel_check=cancel_check,
                 log_fn=log_fn,
+                on_credentials=on_credentials,
             )
             return validate_relogin_result(
                 result,
@@ -220,11 +222,18 @@ def perform_chatgpt_relogin(
             str(password or ""),
             password_provided=bool(str(password or "").strip()),
         )
-        return validate_relogin_result(
+        validated = validate_relogin_result(
             result,
             expected_email=str(email).strip(),
             expected_account_id=str(expected_account_id or "").strip(),
         )
+        if callable(on_credentials):
+            try:
+                on_credentials(dict(validated))
+            except Exception as exc:
+                if callable(log_fn):
+                    log_fn(f"登录凭证检查点保存失败: {str(exc)[:160]}")
+        return validated
     except Exception as exc:
         if protocol_failure is not None:
             raise protocol_failure from exc

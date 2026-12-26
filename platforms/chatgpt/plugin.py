@@ -174,6 +174,63 @@ def _security_from_profile(profile: dict, base: dict | None = None) -> dict:
     return security
 
 
+def _auth_failure_overview(exc: Exception, status_code: int) -> dict:
+    code = ""
+    message = ""
+    response = getattr(exc, "response", None)
+    try:
+        payload = response.json()
+        if isinstance(payload, dict):
+            error_value = payload.get("error")
+            if isinstance(error_value, dict):
+                code = str(error_value.get("code") or error_value.get("type") or "").strip()
+                message = str(error_value.get("message") or "").strip()
+            else:
+                code = str(
+                    payload.get("code")
+                    or payload.get("error_code")
+                    or payload.get("error")
+                    or ""
+                ).strip()
+                message = str(payload.get("message") or payload.get("detail") or "").strip()
+    except Exception:
+        try:
+            message = str(getattr(response, "text", "") or "")[:300]
+        except Exception:
+            message = ""
+    lowered = f"{code} {message} {exc}".casefold()
+    if any(
+        marker in lowered
+        for marker in (
+            "account_deactivated",
+            "deleted or disabled",
+            "account deactivated",
+            "账号已停用",
+            "账号已禁用",
+        )
+    ):
+        return {
+            "valid": False,
+            "validity_status": "deactivated",
+            "check_error": "账号已停用/封禁（account_deactivated）",
+            "check_source": "authentication",
+            "failure_code": "account_deactivated",
+        }
+    if "token_revoked" in lowered or "invalidated oauth token" in lowered:
+        return {
+            "valid": False,
+            "check_error": "登录凭证已失效，需要重新登录（token_revoked）",
+            "check_source": "authentication",
+            "failure_code": "token_revoked",
+        }
+    return {
+        "valid": False,
+        "check_error": f"认证失败（HTTP {status_code}），需要重新登录或检查代理",
+        "check_source": "authentication",
+        "failure_code": "credential_invalid",
+    }
+
+
 def _build_account_state_summary(
     *,
     valid: bool | None,
@@ -482,6 +539,7 @@ class ChatGPTPlatform(BasePlatform):
 
     def check_valid(self, account: Account) -> bool:
         self._last_check_overview = {}
+        self._last_recovered_access_token = ""
         try:
             from platforms.chatgpt.subscription import fetch_subscription_status_details
             from core.proxy_pool import proxy_pool
@@ -516,46 +574,66 @@ class ChatGPTPlatform(BasePlatform):
             if not strict_proxy:
                 proxy_candidates.append((None, False))
 
+            primary_token = str(extra.get("access_token") or account.token or "").strip()
+            backup_token = str(
+                extra.get("access_token_previous")
+                or extra.get("access_token_backup")
+                or ""
+            ).strip()
+            token_candidates: list[str] = []
+            for candidate in (primary_token, backup_token):
+                if candidate and candidate not in token_candidates:
+                    token_candidates.append(candidate)
+            if not token_candidates:
+                token_candidates = [""]
             last_error: Exception | None = None
-            for proxy, should_report in proxy_candidates:
-                try:
-                    fetch_proxy = chain_proxy_url(proxy) if proxy else None
+            last_auth_overview: dict | None = None
+            for token_index, token in enumerate(token_candidates):
+                a.access_token = token
+                last_auth_overview = None
+                for proxy, should_report in proxy_candidates:
                     try:
-                        details = fetch_subscription_status_details(a, proxy=fetch_proxy, timeout=request_timeout)
-                    except TypeError as exc:
-                        # Keep compatibility with lightweight provider stubs
-                        # used by plugins/tests that still expose the old
-                        # two-argument call shape.
-                        if "timeout" not in str(exc):
-                            raise
-                        details = fetch_subscription_status_details(a, proxy=fetch_proxy)
-                    if should_report and proxy:
-                        proxy_pool.report_success(proxy)
-                    status = details.get("status")
-                    valid = status not in ("expired", "invalid", "banned", "deactivated", None)
-                    overview = _build_account_state_summary(
-                        valid=valid,
-                        status=status,
-                        source=details.get("source"),
-                        profile=details.get("me"),
-                        usage=details.get("usage"),
-                    )
-                    self._last_check_overview = overview
-                    return valid
-                except Exception as exc:
-                    last_error = exc
-                    if should_report and proxy:
-                        proxy_pool.report_fail(proxy)
-                    response = getattr(exc, "response", None)
-                    status_code = int(getattr(response, "status_code", 0) or 0)
-                    if status_code in {401, 403}:
-                        self._last_check_overview = {
-                            "valid": False,
-                            "check_error": f"HTTP {status_code}",
-                            "check_source": "authentication",
-                        }
-                        return False
-                    continue
+                        fetch_proxy = chain_proxy_url(proxy) if proxy else None
+                        try:
+                            details = fetch_subscription_status_details(a, proxy=fetch_proxy, timeout=request_timeout)
+                        except TypeError as exc:
+                            # Keep compatibility with lightweight provider stubs
+                            # used by plugins/tests that still expose the old
+                            # two-argument call shape.
+                            if "timeout" not in str(exc):
+                                raise
+                            details = fetch_subscription_status_details(a, proxy=fetch_proxy)
+                        if should_report and proxy:
+                            proxy_pool.report_success(proxy)
+                        status = details.get("status")
+                        valid = status not in ("expired", "invalid", "banned", "deactivated", None)
+                        overview = _build_account_state_summary(
+                            valid=valid,
+                            status=status,
+                            source=details.get("source"),
+                            profile=details.get("me"),
+                            usage=details.get("usage"),
+                        )
+                        self._last_check_overview = overview
+                        if token_index > 0:
+                            self._last_recovered_access_token = token
+                        return valid
+                    except Exception as exc:
+                        last_error = exc
+                        if should_report and proxy:
+                            proxy_pool.report_fail(proxy)
+                        response = getattr(exc, "response", None)
+                        status_code = int(getattr(response, "status_code", 0) or 0)
+                        if status_code in {401, 403}:
+                            last_auth_overview = _auth_failure_overview(exc, status_code)
+                            break
+                        continue
+                if last_auth_overview is not None and token_index >= len(token_candidates) - 1:
+                    self._last_check_overview = dict(last_auth_overview)
+                    return False
+            if last_auth_overview is not None:
+                self._last_check_overview = dict(last_auth_overview)
+                return False
             if last_error is not None and (strict_proxy or raise_check_errors):
                 raise last_error
         except Exception:
@@ -569,6 +647,9 @@ class ChatGPTPlatform(BasePlatform):
 
     def get_last_check_overview(self) -> dict:
         return dict(getattr(self, "_last_check_overview", {}) or {})
+
+    def get_last_recovered_access_token(self) -> str:
+        return str(getattr(self, "_last_recovered_access_token", "") or "")
 
     def _prepare_registration_password(self, password: str | None) -> str | None:
         if password:
@@ -1198,6 +1279,7 @@ class ChatGPTPlatform(BasePlatform):
             }
         if action_id in {"relogin", "enable_2fa"}:
             from platforms.chatgpt.relogin import (
+                RELOGIN_CREDENTIAL_KEYS,
                 ChatGPTReloginError,
                 classify_relogin_failure,
                 perform_chatgpt_relogin,
@@ -1271,6 +1353,76 @@ class ChatGPTPlatform(BasePlatform):
             browser_mode = str(params.get("browser_mode") or "headless").strip().lower()
             headless = browser_mode not in {"headed", "false", "0", "no", "前台", "可见浏览器"}
             keep_browser_open = _truthy(params.get("keep_browser_open"))
+            def _checkpoint_relogin_credentials(partial: dict) -> None:
+                if not isinstance(partial, dict):
+                    return
+                token = str(partial.get("access_token") or "").strip()
+                if not token:
+                    return
+                profile = partial.get("profile") if isinstance(partial.get("profile"), dict) else {}
+                expected_email = str(account.email or "").strip().casefold()
+                remote_email = str(profile.get("email") or partial.get("email") or "").strip().casefold()
+                if remote_email and expected_email and remote_email != expected_email:
+                    self.log("登录凭证检查点跳过: 远端邮箱与本地账号不一致")
+                    return
+                remote_account_id = str(partial.get("account_id") or "").strip()
+                if remote_account_id and a.account_id and remote_account_id != str(a.account_id).strip():
+                    self.log("登录凭证检查点跳过: 远端账号 ID 与本地账号不一致")
+                    return
+                account_id = int(getattr(account, "id", 0) or 0)
+                if account_id <= 0:
+                    return
+                credential_updates: dict = {}
+                for key in RELOGIN_CREDENTIAL_KEYS:
+                    value = partial.get(key)
+                    if value in (None, ""):
+                        continue
+                    if key == "cookies" and isinstance(value, (dict, list)):
+                        value = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+                    credential_updates[key] = value if isinstance(value, (str, int, float, bool)) else str(value)
+                if not credential_updates:
+                    return
+                auth_mode = str(partial.get("registration_auth_mode") or "password_totp").strip()
+                now = utcnow_iso()
+                try:
+                    from datetime import datetime, timezone
+
+                    from sqlmodel import Session as _Session
+
+                    from core.account_graph import patch_account_graph
+                    from core.db import AccountModel, engine as _engine
+
+                    with _Session(_engine) as session:
+                        model = session.get(AccountModel, account_id)
+                        if model is None or model.platform != account.platform:
+                            return
+                        model.updated_at = datetime.now(timezone.utc)
+                        patch_account_graph(
+                            session,
+                            model,
+                            summary_updates={
+                                "checked_at": now,
+                                "valid": True,
+                                "last_error": "",
+                                "profile": profile,
+                                "remote_email": str(profile.get("email") or partial.get("email") or account.email or "").strip(),
+                                "registration_auth_mode": auth_mode,
+                                "security_raw": {
+                                    "last_login_at": now,
+                                    "last_login_status": "succeeded",
+                                    "last_login_auth_mode": auth_mode,
+                                    "last_login_failure_code": "",
+                                },
+                            },
+                            credential_updates=credential_updates,
+                            replace_credential_keys=set(RELOGIN_CREDENTIAL_KEYS),
+                        )
+                        session.add(model)
+                        session.commit()
+                    self.log("登录凭证检查点已原子保存")
+                except Exception as exc:
+                    self.log(f"登录凭证检查点保存失败: {str(exc)[:160]}")
+
             try:
                 result = perform_chatgpt_relogin(
                     email=account.email,
@@ -1286,6 +1438,7 @@ class ChatGPTPlatform(BasePlatform):
                     totp_pending=totp_pending,
                     enable_2fa=action_id == "enable_2fa",
                     login_mode=str(params.get("login_mode") or "auto"),
+                    on_credentials=_checkpoint_relogin_credentials,
                 )
                 self.raise_if_cancelled()
                 if action_id == "enable_2fa" and str(result.get("totp_setup_status") or "") == "failed":

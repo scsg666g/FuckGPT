@@ -1183,6 +1183,55 @@ def _upsert_status(
     return model
 
 
+def _preserve_previous_access_token(
+    session: Session,
+    *,
+    account_id: int,
+    platform: str,
+    new_token: Any,
+) -> None:
+    incoming = _text(new_token)
+    if account_id <= 0 or not incoming:
+        return
+    existing = session.exec(
+        select(AccountAuthCredentialModel)
+        .where(AccountAuthCredentialModel.account_id == account_id)
+        .where(AccountAuthCredentialModel.scope == "platform")
+        .where(AccountAuthCredentialModel.key.in_(["access_token", "accessToken"]))
+    ).first()
+    if existing is None:
+        return
+    previous_value = _text(getattr(existing, "value", ""))
+    if not previous_value or previous_value == incoming:
+        return
+    backup = session.exec(
+        select(AccountAuthCredentialModel)
+        .where(AccountAuthCredentialModel.account_id == account_id)
+        .where(AccountAuthCredentialModel.scope == "platform")
+        .where(AccountAuthCredentialModel.key == "access_token_previous")
+    ).first()
+    now = _utcnow()
+    if backup is None:
+        backup = AccountAuthCredentialModel(
+            account_id=account_id,
+            scope="platform",
+            provider_name=str(getattr(existing, "provider_name", "") or platform or "chatgpt"),
+            credential_type="token",
+            key="access_token_previous",
+            value=previous_value,
+            is_primary=False,
+            source=str(getattr(existing, "source", "") or "backup"),
+            metadata_json="{}",
+            created_at=now,
+            updated_at=now,
+        )
+    else:
+        backup.value = previous_value
+        backup.updated_at = now
+    session.add(backup)
+    session.flush()
+
+
 def _apply_structured_updates(
     session: Session,
     model: AccountModel,
@@ -1197,6 +1246,15 @@ def _apply_structured_updates(
         return
     payload = _safe_dict(summary)
     credential_rows = list(credential_rows or [])
+    for row in credential_rows:
+        if isinstance(row, dict) and _text(row.get("key")) in {"access_token", "accessToken"}:
+            _preserve_previous_access_token(
+                session,
+                account_id=account_id,
+                platform=model.platform,
+                new_token=row.get("value"),
+            )
+            break
     totp_secret_saved = any(
         _text(row.get("key")) == "totp_secret" and row.get("value") not in (None, "")
         for row in credential_rows
@@ -1742,6 +1800,14 @@ def patch_account_graph(
         summary["trial_end_time"] = int(trial_end_time or 0)
 
     updates = _safe_dict(credential_updates)
+    incoming_access_token = updates.get("access_token") or updates.get("accessToken")
+    if incoming_access_token:
+        _preserve_previous_access_token(
+            session,
+            account_id=account_id,
+            platform=model.platform,
+            new_token=incoming_access_token,
+        )
     if replace_credential_keys:
         keys = {_text(key) for key in replace_credential_keys if _text(key)}
         if keys:

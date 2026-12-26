@@ -1252,6 +1252,14 @@ def _run_single_account_check(
             }
             if hasattr(plugin, "get_last_check_overview"):
                 summary_updates.update(plugin.get_last_check_overview() or {})
+            failure_code = str(summary_updates.get("failure_code") or "")
+            if failure_code in {"token_revoked", "credential_invalid"}:
+                summary_updates["_track_invalid_attempt"] = False
+            credential_updates = None
+            if hasattr(plugin, "get_last_recovered_access_token"):
+                recovered_token = str(plugin.get_last_recovered_access_token() or "").strip()
+                if recovered_token:
+                    credential_updates = {"access_token": recovered_token}
             lifecycle_status = None
             if valid:
                 # **bug 修复**：原实现 ``recover_lifecycle_status_for_valid_account``
@@ -1269,13 +1277,33 @@ def _run_single_account_check(
                 model,
                 lifecycle_status=lifecycle_status,
                 summary_updates=summary_updates,
+                credential_updates=credential_updates,
+                replace_credential_keys={"access_token", "accessToken"} if credential_updates else None,
             )
             session.add(model)
             session.commit()
 
-    result = {"account_id": account_id, "valid": bool(valid), "platform": account.platform, "email": account.email}
+    check_overview = plugin.get_last_check_overview() if hasattr(plugin, "get_last_check_overview") else {}
+    failure_code = str((check_overview or {}).get("failure_code") or "")
+    result = {
+        "account_id": account_id,
+        "valid": bool(valid),
+        "platform": account.platform,
+        "email": account.email,
+        "failure_code": failure_code,
+    }
     if logger:
-        logger.log(f"{account.email}: {'有效' if valid else '失效'}")
+        if valid:
+            label = "有效"
+        elif failure_code == "token_revoked":
+            label = "凭证失效（需重新登录）"
+        elif failure_code == "credential_invalid":
+            label = "认证失败（需重新登录或检查代理）"
+        elif failure_code == "account_deactivated" or (check_overview or {}).get("validity_status") == "deactivated":
+            label = "账号已停用/封禁"
+        else:
+            label = "失效"
+        logger.log(f"{account.email}: {label}")
     return valid, result
 
 
