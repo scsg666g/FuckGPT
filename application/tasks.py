@@ -1838,6 +1838,9 @@ def _post_registration_enable_2fa(
     saved_account_id: int,
     logger: TaskLogger,
     proxy_mode: str = "follow_platform",
+    registration_proxy: str | None = None,
+    registration_proxy_mode: str = "",
+    task_id: str = "",
 ) -> None:
     """Enable TOTP after a real password login so password stays usable.
 
@@ -1851,9 +1854,18 @@ def _post_registration_enable_2fa(
             return
         config = getattr(platform, "config", None)
         original_proxy = getattr(config, "proxy", None) if config is not None else None
+        follow_proxy = registration_proxy if registration_proxy is not None else original_proxy
         resolved_proxy, resolved_mode = _resolve_post_registration_2fa_proxy(
             proxy_mode,
-            registration_proxy=original_proxy,
+            registration_proxy=follow_proxy,
+        )
+        from core.account_traffic import record_traffic_event
+        from core.traffic_meter import StageTrafficMeter, classify_2fa_egress
+
+        egress_mode, via_front_proxy = classify_2fa_egress(
+            resolved_mode,
+            resolved_proxy,
+            registration_proxy_mode=registration_proxy_mode,
         )
         if resolved_mode == "direct":
             proxy_text = "直连"
@@ -1869,9 +1881,17 @@ def _post_registration_enable_2fa(
         logger.log(f"{account.email} 注册后执行密码验证并开启 2FA...")
         setattr(account, "id", int(saved_account_id or 0))
         proxy_applied = False
+        two_fa_meter = None
+        two_fa_started = time.perf_counter()
+        two_fa_success = False
+        two_fa_error = ""
         try:
             if config is not None and hasattr(config, "proxy"):
-                config.proxy = resolved_proxy
+                two_fa_meter = StageTrafficMeter(
+                    resolved_proxy,
+                    label=f"two_fa_auto:{saved_account_id}",
+                )
+                config.proxy = two_fa_meter.local_url
                 proxy_applied = True
             result = platform.execute_action(
                 "enable_2fa",
@@ -1882,7 +1902,36 @@ def _post_registration_enable_2fa(
                     "login_mode": "protocol",
                 },
             )
+            two_fa_success = bool(isinstance(result, dict) and result.get("ok"))
+            if not two_fa_success:
+                result_error = result.get("error") if isinstance(result, dict) else ""
+                result_data = result.get("data") if isinstance(result, dict) else ""
+                two_fa_error = str(result_error or result_data or "开启 2FA 失败")
+        except Exception as exc:
+            two_fa_error = str(exc)
+            raise
         finally:
+            if two_fa_meter is not None:
+                snapshot = two_fa_meter.snapshot()
+                two_fa_meter.close()
+                try:
+                    record_traffic_event(
+                        account_id=int(saved_account_id or 0),
+                        stage="two_fa_auto",
+                        egress_mode=egress_mode,
+                        via_front_proxy=via_front_proxy,
+                        snapshot=snapshot,
+                        success=two_fa_success,
+                        error=two_fa_error,
+                        duration_ms=int((time.perf_counter() - two_fa_started) * 1000),
+                        detail={
+                            "resolved_mode": resolved_mode,
+                            "proxy_mode": str(proxy_mode or "follow_platform"),
+                        },
+                        task_id=task_id,
+                    )
+                except Exception:
+                    pass
             if proxy_applied:
                 config.proxy = original_proxy
         if logger.is_cancel_requested():
@@ -2154,6 +2203,24 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
         allocation_succeeded = False
         failure_reason = ""
         existing_account_failure = False
+        worker_traffic_events: list[dict[str, Any]] = []
+
+        def _flush_worker_traffic(target_account_id: int | None) -> None:
+            if not worker_traffic_events:
+                return
+            from core.account_traffic import record_traffic_events
+
+            pending = worker_traffic_events[:]
+            worker_traffic_events.clear()
+            try:
+                record_traffic_events(
+                    pending,
+                    account_id=target_account_id,
+                    task_id=task_id,
+                )
+            except Exception:
+                pass
+
         try:
             if index < count:
                 logger.log(f"开始注册第 {index + 1}/{count} 个账号")
@@ -2205,27 +2272,56 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                         )
                         platform_proxy = proxy_lease.url
                     worker_payload["extra"]["_registration_round"] = f"{mailbox_round}.{proxy_attempt}"
-                    platform = _build_platform_instance(
-                        platform_name,
-                        worker_payload,
-                        logger,
-                        platform_proxy=platform_proxy,
-                        mailbox_proxy=mailbox_proxy,
-                        shared_mailbox=shared_mailbox,
-                        task_id=task_id,
-                        subtask_id=subtask_id,
+                    from core.account_traffic import build_traffic_event
+                    from core.traffic_meter import StageTrafficMeter, classify_proxy_route
+
+                    register_egress, register_via_front = classify_proxy_route(
+                        platform_proxy,
+                        requested_mode=platform_proxy_mode,
                     )
+                    register_meter = None
+                    register_proxy = platform_proxy
+                    register_started = time.perf_counter()
+                    register_ok = False
+                    register_error = ""
+                    try:
+                        register_meter = StageTrafficMeter(
+                            platform_proxy,
+                            label=f"register:{subtask_id}:{mailbox_round}.{proxy_attempt}",
+                        )
+                        register_proxy = register_meter.local_url
+                    except Exception:
+                        register_meter = None
+                        register_proxy = platform_proxy
+                    try:
+                        platform = _build_platform_instance(
+                            platform_name,
+                            worker_payload,
+                            logger,
+                            platform_proxy=register_proxy,
+                            mailbox_proxy=mailbox_proxy,
+                            shared_mailbox=shared_mailbox,
+                            task_id=task_id,
+                            subtask_id=subtask_id,
+                        )
+                    except Exception:
+                        if register_meter is not None:
+                            register_meter.close()
+                            register_meter = None
+                        raise
                     logger.log(
                         f"ChatGPT/Codex 代理: {mask_proxy_url(platform_proxy) if platform_proxy else '直连'}"
                         f"（{platform_proxy_mode}）"
                     )
                     try:
                         account = platform.register(email=email, password=password)
+                        register_ok = True
                         allocation_id = MailboxAllocationLifecycle.allocation_id_from_account(account)
                         failure_reason = ""
                         existing_account_failure = False
                         break
                     except Exception as exc:
+                        register_error = str(exc)
                         round_failure = str(exc)
                         round_identity = getattr(platform, "_last_identity", None)
                         round_existing = bool(getattr(exc, "preserve_mailbox", False))
@@ -2322,6 +2418,37 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                         )
                         proxy_attempt += 1
                         platform = None
+                    finally:
+                        if register_meter is not None:
+                            snapshot = register_meter.snapshot()
+                            register_meter.close()
+                            register_meter = None
+                            event = build_traffic_event(
+                                stage="register",
+                                egress_mode=register_egress,
+                                via_front_proxy=register_via_front,
+                                snapshot=snapshot,
+                                success=register_ok,
+                                error=register_error,
+                                duration_ms=int((time.perf_counter() - register_started) * 1000),
+                                detail={
+                                    "subtask_id": subtask_id,
+                                    "mailbox_round": mailbox_round,
+                                    "proxy_attempt": proxy_attempt,
+                                },
+                                task_id=task_id,
+                            )
+                            if (
+                                event["bytes_upload"] + event["bytes_download"] > 0
+                                or event["connections"] > 0
+                            ):
+                                worker_traffic_events.append(event)
+                        if (
+                            platform is not None
+                            and getattr(platform, "config", None) is not None
+                            and hasattr(platform.config, "proxy")
+                        ):
+                            platform.config.proxy = platform_proxy
                 if account is not None:
                     break
                 failure_reason = round_failure
@@ -2422,6 +2549,7 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                         platform=account.platform,
                     )
                 registration_session.commit()
+            _flush_worker_traffic(saved_account_id)
             if allocation_id:
                 allocation_succeeded = True
             if proxy_lease is not None:
@@ -2446,6 +2574,9 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                     saved_account_id=saved_account_id,
                     logger=logger,
                     proxy_mode=str(extra.get("enable_2fa_proxy_mode") or ""),
+                    registration_proxy=platform_proxy,
+                    registration_proxy_mode=platform_proxy_mode,
+                    task_id=task_id,
                 )
             post_codex_oauth = dict((account.extra or {}).get("post_codex_oauth") or {})
             auto_codex_oauth_enabled = str(extra.get("auto_codex_oauth_after_register") or "").strip().lower() in {
@@ -2524,6 +2655,7 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
         except Exception as exc:
             failure_reason = str(exc)
             existing_account_failure = bool(getattr(exc, "preserve_mailbox", False))
+            _flush_worker_traffic(None)
             if logger.is_cancel_requested() or str(exc) == "任务已取消":
                 return "__cancel_requested__"
             if proxy_lease is not None and is_retryable_network_error(exc):
@@ -2563,6 +2695,7 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                     )
             if proxy_lease is not None:
                 proxy_lease.release()
+            _flush_worker_traffic(None)
             logger.clear_subtask()
 
     success = 0

@@ -774,7 +774,7 @@ def test_register_task_forces_mailbox_api_direct_and_hides_proxy_log(monkeypatch
     )
 
     assert logger.finished == (tasks_module.TASK_STATUS_SUCCEEDED, "")
-    assert captured["platform_proxy"] == "socks5://user:pass@proxy.example:1080"
+    assert str(captured["platform_proxy"]).startswith("http://127.0.0.1:")
     assert captured["mailbox_proxy"] is None
     assert captured["mailbox_factory_proxy"] is None
     assert not any(
@@ -873,11 +873,14 @@ def test_register_worker_replaces_proxy_after_network_failure(monkeypatch):
             pass
 
     class FakePlatform:
+        calls = 0
+
         def __init__(self, proxy):
             self.proxy = proxy
 
         def register(self, email=None, password=None):
-            if self.proxy.endswith(":8001"):
+            type(self).calls += 1
+            if type(self).calls == 1:
                 raise requests.exceptions.ProxyError("Unable to connect to proxy")
             return Account(
                 platform="chatgpt",

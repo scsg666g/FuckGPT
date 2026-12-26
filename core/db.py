@@ -189,6 +189,36 @@ class AccountUsageSnapshotModel(SQLModel, table=True):
         self.raw_json = json.dumps(data or {}, ensure_ascii=False, default=str)
 
 
+class AccountTrafficEventModel(SQLModel, table=True):
+    __tablename__ = "account_traffic_events"
+    __table_args__ = (
+        Index("ix_account_traffic_events_account_created", "account_id", "created_at", "id"),
+        Index("ix_account_traffic_events_task_created", "task_id", "created_at"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    account_id: Optional[int] = Field(default=None, index=True, foreign_key="accounts.id", ondelete="SET NULL")
+    task_id: str = Field(default="", index=True)
+    stage: str = Field(default="register", index=True)
+    egress_mode: str = Field(default="direct", index=True)
+    via_front_proxy: bool = Field(default=False)
+    bytes_upload: int = 0
+    bytes_download: int = 0
+    connections: int = 0
+    success: bool = Field(default=False)
+    error: str = ""
+    duration_ms: int = 0
+    detail_json: str = "{}"
+    created_at: datetime = Field(default_factory=_utcnow, index=True)
+
+    def get_detail(self) -> dict:
+        try:
+            data = json.loads(self.detail_json or "{}")
+        except Exception:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+
 class AccountCodexAuthModel(SQLModel, table=True):
     __tablename__ = "account_codex_auth"
 

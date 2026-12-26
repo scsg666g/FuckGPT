@@ -835,9 +835,62 @@ class PlatformRuntime:
             action_proxy = None
         if proxy_mode == PROXY_MODE_PROXY_SERVICE and not action_proxy:
             return ActionExecutionResult(ok=False, error="代理服务未返回可用代理")
+        import time
+
+        from core.account_traffic import record_traffic_event, stage_for_action
+        from core.traffic_meter import StageTrafficMeter, classify_proxy_route
+
+        meter_stage = stage_for_action(command.action_id)
+        meter = None
+        meter_egress = "direct"
+        meter_via_front = False
+        meter_started = time.perf_counter()
+        meter_task_id = str(params.get("_traffic_task_id") or "")
+        runtime_proxy = action_proxy
+        if meter_stage:
+            effective_mode = str(params.get("_proxy_log_mode") or proxy_mode or "").strip()
+            meter_egress, meter_via_front = classify_proxy_route(
+                action_proxy,
+                requested_mode=effective_mode,
+            )
+            try:
+                meter = StageTrafficMeter(
+                    action_proxy,
+                    label=f"{meter_stage}:{command.account_id}",
+                )
+                runtime_proxy = meter.local_url
+            except Exception:
+                meter = None
+                runtime_proxy = action_proxy
+
+        def _finish_action_meter(success: bool, error: str = "") -> None:
+            nonlocal meter
+            if meter is None:
+                return
+            active_meter = meter
+            meter = None
+            try:
+                snapshot = active_meter.snapshot()
+                record_traffic_event(
+                    account_id=int(command.account_id or 0) or None,
+                    stage=meter_stage,
+                    egress_mode=meter_egress,
+                    via_front_proxy=meter_via_front,
+                    snapshot=snapshot,
+                    success=bool(success),
+                    error=str(error or "")[:500],
+                    duration_ms=int((time.perf_counter() - meter_started) * 1000),
+                    detail={"action_id": command.action_id},
+                    task_id=meter_task_id,
+                )
+            except Exception:
+                pass
+            finally:
+                active_meter.close()
+
         instance = platform_cls(
             config=RegisterConfig(
-                proxy=action_proxy,
+                proxy=runtime_proxy,
                 extra={"disable_proxy_pool": proxy_mode == PROXY_MODE_DIRECT},
             )
         )
@@ -860,6 +913,7 @@ class PlatformRuntime:
         with Session(engine) as session:
             model = session.get(AccountModel, command.account_id)
             if not model or model.platform != command.platform:
+                _finish_action_meter(False, "账号不存在")
                 return ActionExecutionResult(ok=False, error="账号不存在")
             account = build_platform_account(session, model)
             try:
@@ -869,13 +923,17 @@ class PlatformRuntime:
 
         try:
             if callable(cancel_check) and cancel_check():
+                _finish_action_meter(False, "任务已取消")
                 return ActionExecutionResult(ok=False, error="任务已取消")
             action_params = dict(command.params or {})
             action_params.pop("_proxy_log_mode", None)
+            action_params.pop("_traffic_task_id", None)
             result = instance.execute_action(command.action_id, account, action_params)
         except NotImplementedError as exc:
+            _finish_action_meter(False, str(exc))
             return ActionExecutionResult(ok=False, data={"error_type": "not_supported"}, error=str(exc))
         except Exception as exc:
+            _finish_action_meter(False, str(exc))
             failure = {"ok": False, "error": str(exc)}
             _persist_action_result(command, failure)
             return ActionExecutionResult(ok=False, error=str(exc))
@@ -883,8 +941,10 @@ class PlatformRuntime:
         if not isinstance(result, dict):
             result = {"ok": False, "error": "平台动作返回格式无效"}
         _persist_action_result(command, result)
+        action_ok = bool(result.get("ok"))
+        _finish_action_meter(action_ok, str(result.get("error", "") or ""))
         return ActionExecutionResult(
-            ok=bool(result.get("ok")),
+            ok=action_ok,
             data=_safe_action_result_data(command.action_id, result.get("data")),
             error=str(result.get("error", "")),
         )

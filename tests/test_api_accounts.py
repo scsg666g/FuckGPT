@@ -1468,7 +1468,9 @@ def test_post_registration_enable_2fa_overrides_and_restores_proxy(client, monke
         logger=Logger(),
         proxy_mode="direct",
     )
-    assert seen_proxies == [None]
+    assert len(seen_proxies) == 1
+    assert str(seen_proxies[0]).startswith("http://127.0.0.1:")
+    assert seen_proxies[0] != "http://registration-proxy.example:8080"
     assert platform.config.proxy == "http://registration-proxy.example:8080"
 
     monkeypatch.setattr(
@@ -1482,5 +1484,125 @@ def test_post_registration_enable_2fa_overrides_and_restores_proxy(client, monke
         logger=Logger(),
         proxy_mode="front_proxy",
     )
-    assert seen_proxies == [None, "http://front-proxy.example:7890"]
+    assert len(seen_proxies) == 2
+    assert str(seen_proxies[1]).startswith("http://127.0.0.1:")
+    assert seen_proxies[1] != seen_proxies[0]
     assert platform.config.proxy == "http://registration-proxy.example:8080"
+
+
+def test_stage_traffic_meter_direct_and_upstream_isolation():
+    import socket
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from core.traffic_meter import StageTrafficMeter
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b"meter-ok"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    target = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    target_port = target.server_address[1]
+    threading.Thread(target=target.serve_forever, daemon=True).start()
+    upstream = StageTrafficMeter(None, label="upstream")
+    meter = StageTrafficMeter(upstream.local_url, label="worker")
+    try:
+        request = (
+            f"GET http://127.0.0.1:{target_port}/data HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{target_port}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+        with socket.create_connection(("127.0.0.1", meter.port), timeout=5) as client:
+            client.sendall(request)
+            chunks = []
+            while True:
+                chunk = client.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        response = b"".join(chunks)
+        assert b"meter-ok" in response
+        worker = meter.snapshot()
+        service = upstream.snapshot()
+        assert worker["connections"] >= 1
+        assert worker["upload_bytes"] > 0
+        assert worker["download_bytes"] > 0
+        assert service["upload_bytes"] > 0
+        assert service["download_bytes"] > 0
+        assert worker["upload_bytes"] == service["upload_bytes"]
+        assert worker["download_bytes"] == service["download_bytes"]
+    finally:
+        meter.close()
+        upstream.close()
+        target.shutdown()
+        target.server_close()
+
+
+def test_account_traffic_summary_api(client):
+    from core.account_traffic import record_traffic_events
+
+    account_id = _create_account(email="traffic-summary@example.com")
+    record_traffic_events(
+        [
+            {
+                "task_id": "task-traffic",
+                "stage": "register",
+                "egress_mode": "proxy_service",
+                "via_front_proxy": True,
+                "bytes_upload": 1000,
+                "bytes_download": 3000,
+                "connections": 4,
+                "success": True,
+            },
+            {
+                "task_id": "task-traffic",
+                "stage": "two_fa_auto",
+                "egress_mode": "front_proxy",
+                "via_front_proxy": False,
+                "bytes_upload": 500,
+                "bytes_download": 1500,
+                "connections": 2,
+                "success": True,
+            },
+            {
+                "task_id": "task-traffic",
+                "stage": "register",
+                "egress_mode": "direct",
+                "via_front_proxy": False,
+                "bytes_upload": 100,
+                "bytes_download": 200,
+                "connections": 1,
+                "success": False,
+                "error": "temporary failure",
+            },
+        ],
+        account_id=account_id,
+        task_id="task-traffic",
+    )
+    response = client.get(f"/api/accounts/{account_id}")
+    assert response.status_code == 200
+    traffic = response.json()["traffic"]
+    assert traffic["has_data"] is True
+    assert traffic["total_bytes"] == 6300
+    assert traffic["upload_bytes"] == 1600
+    assert traffic["download_bytes"] == 4700
+    assert traffic["connections"] == 7
+    assert traffic["registration_bytes"] == 4300
+    assert traffic["two_fa_bytes"] == 2000
+    assert traffic["proxy_service_bytes"] == 4000
+    assert traffic["front_proxy_bytes"] == 2000
+    assert traffic["direct_bytes"] == 300
+    assert traffic["via_front_proxy_bytes"] == 4000
+    assert traffic["failed_bytes"] == 300
+    assert len(traffic["events"]) == 3
+    assert traffic["events"][0]["stage"] == "register"
+    listed = client.get("/api/accounts", params={"platform": "chatgpt", "page_size": 20}).json()
+    assert listed["items"][0]["traffic"]["total_bytes"] == 6300

@@ -6,6 +6,7 @@ from sqlalchemy import delete, func
 from sqlmodel import Session, select
 
 from core.account_display import build_account_display_summary
+from core.account_traffic import load_traffic_summaries
 from core.datetime_utils import ensure_utc_datetime, serialize_datetime
 from core.db import AccountModel, AccountPushDeliveryModel, engine
 from core.account_graph import (
@@ -58,6 +59,7 @@ def _to_record(
     push_deliveries: list[dict] | None = None,
     *,
     for_filtering: bool = False,
+    traffic: dict | None = None,
 ) -> AccountRecord:
     graph = graph or {}
     overview = graph.get("overview") or {}
@@ -98,6 +100,7 @@ def _to_record(
         provider_accounts=list(graph.get("provider_accounts") or []),
         provider_resources=provider_resources,
         push_deliveries=list(push_deliveries or []),
+        traffic=dict(traffic or {}),
         created_at=model.created_at,
         updated_at=model.updated_at,
     )
@@ -427,12 +430,18 @@ class AccountsRepository:
                     "last_attempt_at": serialize_datetime(delivery.last_attempt_at),
                     "pushed_at": serialize_datetime(delivery.pushed_at),
                 })
+        traffic_by_account = (
+            {}
+            if for_filtering
+            else load_traffic_summaries(session, account_ids)
+        )
         return [
             _to_record(
                 model,
                 graphs.get(int(model.id or 0), {}),
                 deliveries_by_account.get(int(model.id or 0), []),
                 for_filtering=for_filtering,
+                traffic=traffic_by_account.get(int(model.id or 0), {}),
             )
             for model in models
         ]

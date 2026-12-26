@@ -215,6 +215,42 @@ function getAccountSecurity(acc: any) {
   return security && typeof security === 'object' ? security : {}
 }
 
+function getAccountTraffic(acc: any) {
+  const traffic = acc?.traffic
+  return traffic && typeof traffic === 'object' ? traffic : {}
+}
+
+function formatTrafficBytes(value: any) {
+  const size = Number(value || 0)
+  if (!Number.isFinite(size) || size <= 0) return '—'
+  if (size < 1024) return `${Math.round(size)} B`
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
+  if (size < 1024 * 1024 * 1024) return `${(size / (1024 * 1024)).toFixed(2)} MB`
+  return `${(size / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
+function trafficStageLabel(stage: string) {
+  const labels: Record<string, string> = {
+    register: '注册',
+    two_fa_auto: '2FA（自动）',
+    enable_2fa: '开启 2FA',
+    relogin: '重新登录',
+    reset_password: '重置密码',
+    codex_oauth: 'Codex OAuth',
+  }
+  return labels[stage] || stage || '其他'
+}
+
+function trafficEgressLabel(egressMode: string, viaFrontProxy?: boolean) {
+  const labels: Record<string, string> = {
+    proxy_service: viaFrontProxy ? '代理服务（经前置）' : '代理服务',
+    front_proxy: '前置代理',
+    direct: '直连',
+    manual: '手动代理',
+  }
+  return labels[egressMode] || egressMode || '未知'
+}
+
 function getDeactivationInfo(acc: any) {
   const security = getAccountSecurity(acc)
   return {
@@ -1932,6 +1968,8 @@ function DetailModal({ acc, onClose, onSave }: { acc: any; onClose: () => void; 
   const displayBadges = getDisplayBadges(acc)
   const displaySections = getDisplaySections(acc)
   const pushDeliveries = Array.isArray(acc?.push_deliveries) ? acc.push_deliveries : []
+  const accountTraffic = getAccountTraffic(acc)
+  const trafficEvents = Array.isArray(accountTraffic?.events) ? accountTraffic.events : []
   const amr = Array.isArray(security?.amr) ? security.amr.filter(Boolean) : []
   const credits: Record<string, unknown> = usage?.credits && typeof usage.credits === 'object' ? usage.credits : {}
   const creditFields = [
@@ -2104,6 +2142,56 @@ function DetailModal({ acc, onClose, onSave }: { acc: any; onClose: () => void; 
                   </a>
                 ) : subscription?.cashier_url || '未记录'}
               />
+            </AccountDetailSection>
+
+            <AccountDetailSection title="流量消耗">
+              {accountTraffic?.has_data ? (
+                <>
+                  <AccountDetailField
+                    label="总流量"
+                    value={`${formatTrafficBytes(accountTraffic.total_bytes)}（上传 ${formatTrafficBytes(accountTraffic.upload_bytes)} / 下载 ${formatTrafficBytes(accountTraffic.download_bytes)}）`}
+                  />
+                  <AccountDetailField label="注册阶段" value={formatTrafficBytes(accountTraffic.registration_bytes)} />
+                  <AccountDetailField label="2FA 阶段" value={formatTrafficBytes(accountTraffic.two_fa_bytes)} />
+                  <AccountDetailField
+                    label="代理服务"
+                    value={`${formatTrafficBytes(accountTraffic.proxy_service_bytes)}${Number(accountTraffic.via_front_proxy_bytes || 0) > 0 ? `（其中经前置 ${formatTrafficBytes(accountTraffic.via_front_proxy_bytes)}）` : ''}`}
+                  />
+                  <AccountDetailField label="前置代理（仅有前置）" value={formatTrafficBytes(accountTraffic.front_proxy_bytes)} />
+                  <AccountDetailField label="直连" value={formatTrafficBytes(accountTraffic.direct_bytes)} />
+                  {Number(accountTraffic.manual_bytes || 0) > 0 ? (
+                    <AccountDetailField label="手动代理" value={formatTrafficBytes(accountTraffic.manual_bytes)} />
+                  ) : null}
+                  <AccountDetailField label="失败/重试" value={formatTrafficBytes(accountTraffic.failed_bytes)} />
+                  <AccountDetailField label="连接次数" value={`${Number(accountTraffic.connections || 0)} 次`} />
+                  <AccountDetailField
+                    label="最近记录"
+                    value={formatOptionalDateTime(String(accountTraffic.updated_at || ''), language) || accountTraffic.updated_at || '未记录'}
+                  />
+                  <AccountDetailField
+                    label="阶段明细"
+                    wide
+                    value={
+                      <div className="space-y-1 text-xs">
+                        {trafficEvents.slice(0, 20).map((event: any) => (
+                          <div key={event.id} className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span className="font-medium text-[var(--text-primary)]">{trafficStageLabel(String(event.stage || ''))}</span>
+                            <span className="text-[var(--text-muted)]">{trafficEgressLabel(String(event.egress_mode || ''), Boolean(event.via_front_proxy))}</span>
+                            <span className="font-mono text-[var(--text-primary)]">{formatTrafficBytes(event.bytes_total)}</span>
+                            <span className={event.success ? 'text-emerald-500' : 'text-red-400'}>
+                              {event.success ? '成功' : `失败${event.error ? `：${String(event.error).slice(0, 120)}` : ''}`}
+                            </span>
+                            {event.created_at ? <span className="text-[var(--text-muted)]">{formatOptionalDateTime(String(event.created_at), language) || event.created_at}</span> : null}
+                          </div>
+                        ))}
+                        {trafficEvents.length === 0 ? <span className="text-[var(--text-muted)]">暂无事件明细</span> : null}
+                      </div>
+                    }
+                  />
+                </>
+              ) : (
+                <AccountDetailField wide label="记录状态" value="暂无流量记录（旧账号未采集；新注册、开启 2FA 或重新登录后会开始记录）" />
+              )}
             </AccountDetailSection>
 
             <AccountDetailSection title="安全">
@@ -3245,12 +3333,13 @@ export default function Accounts() {
             </p>
           )}
           <div className="glass-table-wrap min-h-0 flex-1 overflow-auto">
-        <table className="table-fixed w-full min-w-[1280px] text-sm">
+        <table className="table-fixed w-full min-w-[1460px] text-sm">
           <colgroup>
             <col className="w-10" />
             <col className="w-[240px]" />
             <col className="w-[110px]" />
             <col className="w-[220px]" />
+            <col className="w-[170px]" />
             <col className="w-[120px]" />
             <col className="w-[150px]" />
             <col className="w-[64px]" />
@@ -3287,6 +3376,7 @@ export default function Accounts() {
               </th>
               <th className="px-3 py-2 text-left">{t('common.password')}</th>
               <th className="px-3 py-2 text-left">{t('common.status')}</th>
+              <th className="px-3 py-2 text-left" title="注册与后续登录/2FA 的代理流量（含前置代理与代理服务拆分）">流量</th>
               <th className="px-3 py-2 text-left">Codex</th>
               <th className="px-3 py-2 text-left">推送状态</th>
               <th className="px-3 py-2 text-left">{t('accounts.link')}</th>
@@ -3297,7 +3387,7 @@ export default function Accounts() {
           <tbody>
             {accounts.length === 0 && (
               <tr>
-                <td colSpan={9} className="px-4 py-24 text-center">
+                <td colSpan={10} className="px-4 py-24 text-center">
                   <div className="flex flex-col items-center justify-center space-y-3">
                     <div className="flex h-12 w-12 items-center justify-center rounded-full bg-[var(--bg-pane)] border border-[var(--border)] shadow-sm">
                       <svg className="h-6 w-6 text-[var(--text-muted)]" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M20 13V6a2 2 0 00-2-2H6a2 2 0 00-2 2v7m16 0v5a2 2 0 01-2 2H6a2 2 0 01-2-2v-5m16 0h-2.586a1 1 0 00-.707.293l-2.414 2.414a1 1 0 01-.707.293h-3.172a1 1 0 01-.707-.293l-2.414-2.414A1 1 0 006.586 13H4" /></svg>
@@ -3320,6 +3410,34 @@ export default function Accounts() {
                 const codexStatus = getCodexStatus(acc)
                 const accountSecurity = getAccountSecurity(acc)
                 const pushDelivery = getLatestPushDelivery(acc)
+                const accountTraffic = getAccountTraffic(acc)
+                const hasAccountTraffic = Boolean(accountTraffic?.has_data)
+                const trafficTotal = Number(accountTraffic?.total_bytes || 0)
+                const trafficService = Number(accountTraffic?.proxy_service_bytes || 0)
+                const trafficFront = Number(accountTraffic?.front_proxy_bytes || 0)
+                const trafficDirect = Number(accountTraffic?.direct_bytes || 0)
+                const trafficManual = Number(accountTraffic?.manual_bytes || 0)
+                const trafficTwoFA = Number(accountTraffic?.two_fa_bytes || 0)
+                const trafficViaFront = Number(accountTraffic?.via_front_proxy_bytes || 0)
+                const trafficFailed = Number(accountTraffic?.failed_bytes || 0)
+                const trafficBreakdown = [
+                  trafficService > 0 ? `${trafficViaFront === trafficService ? '服务(经前置)' : '服务'} ${formatTrafficBytes(trafficService)}` : '',
+                  trafficFront > 0 ? `前置 ${formatTrafficBytes(trafficFront)}` : '',
+                  trafficDirect > 0 ? `直连 ${formatTrafficBytes(trafficDirect)}` : '',
+                  trafficManual > 0 ? `手动 ${formatTrafficBytes(trafficManual)}` : '',
+                ].filter(Boolean)
+                const trafficTooltip = hasAccountTraffic
+                  ? [
+                      `总流量: ${formatTrafficBytes(trafficTotal)}`,
+                      `注册: ${formatTrafficBytes(accountTraffic?.registration_bytes)}`,
+                      `2FA: ${formatTrafficBytes(trafficTwoFA)}`,
+                      `代理服务: ${formatTrafficBytes(trafficService)}${trafficViaFront > 0 ? `（其中经前置 ${formatTrafficBytes(trafficViaFront)}）` : ''}`,
+                      `前置代理: ${formatTrafficBytes(trafficFront)}`,
+                      `直连: ${formatTrafficBytes(trafficDirect)}`,
+                      trafficManual > 0 ? `手动代理: ${formatTrafficBytes(trafficManual)}` : '',
+                      trafficFailed > 0 ? `失败/重试: ${formatTrafficBytes(trafficFailed)}` : '',
+                    ].filter(Boolean).join('\n')
+                  : '暂无流量记录（旧账号未采集）'
                 const pushDisplayTime = pushDelivery?.status === 'success'
                   ? pushDelivery?.pushed_at || pushDelivery?.last_attempt_at
                   : pushDelivery?.last_attempt_at
@@ -3421,6 +3539,29 @@ export default function Accounts() {
                       </div>
                     )}
                   </div>
+                </td>
+                <td className="overflow-hidden px-3 py-2.5 align-top" title={trafficTooltip}>
+                  {hasAccountTraffic ? (
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono text-[13px] font-medium text-[var(--text-primary)]">
+                          {formatTrafficBytes(trafficTotal)}
+                        </span>
+                        {trafficTwoFA > 0 ? (
+                          <span className="rounded border border-[var(--border)] px-1 py-0.5 text-[10px] text-[var(--text-muted)]">
+                            2FA {formatTrafficBytes(trafficTwoFA)}
+                          </span>
+                        ) : null}
+                      </div>
+                      {trafficBreakdown.length > 0 ? (
+                        <div className="truncate text-[10px] text-[var(--text-muted)]">
+                          {trafficBreakdown.join(' · ')}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : (
+                    <span className="text-xs text-[var(--text-muted)]/60">—</span>
+                  )}
                 </td>
                 <td className="overflow-hidden px-3 py-2.5 align-top">
                   {codexStatus.authorized ? (

@@ -182,6 +182,7 @@ def execute_runtime_action_with_worker_proxy(
                 runtime_params["platform_proxy_mode"] = PROXY_MODE_MANUAL
                 runtime_params["platform_proxy_value"] = lease.url
                 runtime_params["_proxy_log_mode"] = PROXY_MODE_PROXY_SERVICE
+            runtime_params["_traffic_task_id"] = str(scope_id or "")
             runtime = (runtime_factory or PlatformRuntime)()
             result = runtime.execute_action(
                 ActionExecutionCommand(

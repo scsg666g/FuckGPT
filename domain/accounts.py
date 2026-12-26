@@ -27,6 +27,7 @@ class AccountRecord:
     provider_accounts: list[dict] = field(default_factory=list)
     provider_resources: list[dict] = field(default_factory=list)
     push_deliveries: list[dict] = field(default_factory=list)
+    traffic: dict = field(default_factory=dict)
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 
