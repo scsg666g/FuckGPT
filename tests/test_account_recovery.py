@@ -66,3 +66,24 @@ def test_account_recovery_marks_explicitly_invalid_post_login_state_as_failed():
     assert outcome.recovery_failed is True
     assert outcome.final is refreshed
     assert outcome.relogin_error == "自动重新登录后账号仍为失效状态"
+
+
+def test_account_recovery_relogin_all_skips_precheck_and_rechecks_after_login():
+    checks = iter([AccountStateSnapshot(ok=True, valid=True, data={"plan": "plus"})])
+    actions: list[str] = []
+    logs: list[tuple[str, str]] = []
+
+    outcome = check_and_recover_account(
+        check_state=lambda: actions.append("check") or next(checks),
+        relogin=lambda: actions.append("relogin") or AccountReloginResult(ok=True),
+        relogin_invalid=False,
+        relogin_all=True,
+        log_fn=lambda message, level="info": logs.append((level, message)),
+        label="test@example.com: ",
+    )
+
+    assert actions == ["relogin", "check"]
+    assert outcome.relogin_attempted is True
+    assert outcome.relogin_ok is True
+    assert outcome.final.valid is True
+    assert any("邮箱+密码+2FA" in message for _level, message in logs)

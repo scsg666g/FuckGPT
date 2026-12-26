@@ -131,6 +131,7 @@ def test_perform_relogin_enables_existing_account_only(monkeypatch):
         password="Secret123!",
         expected_account_id="acct-1",
         headless=True,
+        login_mode="browser",
     )
 
     assert captured["init"]["existing_account_only"] is True
@@ -628,10 +629,172 @@ def test_chatgpt_actions_expose_relogin():
     actions = runtime_module.PlatformRuntime().list_actions("chatgpt")
     relogin = next(action for action in actions if action.id == "relogin")
 
-    assert relogin.label == "重新登录"
+    assert relogin.label == "重新登录（密码+2FA 刷新）"
     assert [parameter.key for parameter in relogin.params] == [
         "browser_mode",
         "keep_browser_open",
+        "login_mode",
         "platform_proxy_mode",
         "platform_proxy_value",
     ]
+    enable_2fa = next(action for action in actions if action.id == "enable_2fa")
+    assert enable_2fa.label == "开启 2FA（TOTP）"
+
+
+def test_perform_relogin_passes_totp_and_enable_2fa_to_worker(monkeypatch):
+    captured = {}
+
+    class FakeWorker:
+        def __init__(self, **kwargs):
+            captured["init"] = kwargs
+
+        def run_isolated(self, email, password, *, password_provided):
+            return {
+                "access_token": "new-access",
+                "session_token": "new-session",
+                "account_id": "acct-1",
+                "profile": {"email": email},
+                "registration_auth_mode": "password_totp",
+                "totp_secret": "JBSWY3DPEHPK3PXP",
+                "totp_enabled": True,
+                "mfa_enabled": True,
+                "totp_setup_status": "succeeded",
+            }
+
+    monkeypatch.setattr("platforms.chatgpt.browser_register.ChatGPTBrowserRegister", FakeWorker)
+    result = perform_chatgpt_relogin(
+        email="user@example.com",
+        password="Secret123!",
+        totp_secret="BASE32SECRET",
+        enable_2fa=True,
+        headless=True,
+        login_mode="browser",
+    )
+    assert captured["init"]["totp_secret"] == "BASE32SECRET"
+    assert captured["init"]["enable_2fa"] is True
+    assert result["totp_enabled"] is True
+    assert result["mfa_enabled"] is True
+
+
+def test_browser_mfa_branch_submits_totp_and_continues(monkeypatch):
+    from platforms.chatgpt import browser_register
+
+    calls = []
+    page = type("Page", (), {"url": "https://auth.openai.com/mfa-challenge/factor-1"})()
+    states = iter([
+        {"page_type": "chatgpt_home", "current_url": "https://chatgpt.com/"},
+    ])
+
+    monkeypatch.setattr(browser_register, "_seed_browser_device_id", lambda *a: None)
+    monkeypatch.setattr(
+        browser_register,
+        "_start_browser_signup_via_authorize",
+        lambda *a: {"page_type": "mfa_challenge", "current_url": page.url, "payload": {}},
+    )
+    monkeypatch.setattr(browser_register, "_get_cookies", lambda *a: {})
+    monkeypatch.setattr(browser_register, "_browser_registration_flow", browser_register._browser_registration_flow)
+    monkeypatch.setattr(browser_register, "_extract_mfa_factor_id", lambda state, p: "factor-1")
+    monkeypatch.setattr(
+        browser_register,
+        "_submit_totp_mfa_in_browser",
+        lambda p, factor_id, secret, log: calls.append((factor_id, secret)) or {"continue_url": "https://chatgpt.com/"},
+    )
+    monkeypatch.setattr(browser_register, "_goto_with_retry", lambda *a, **k: None)
+    monkeypatch.setattr(browser_register, "_derive_registration_state_from_page", lambda p: next(states))
+    monkeypatch.setattr(browser_register, "_is_registration_complete", lambda state: state.get("page_type") == "chatgpt_home")
+    monkeypatch.setattr(browser_register, "_handle_post_signup_onboarding", lambda *a: None)
+    monkeypatch.setattr(browser_register, "_extract_flow_state", lambda data, url: {"page_type": "chatgpt_home", "current_url": url})
+
+    result = browser_register._browser_registration_flow(
+        page,
+        "user@example.com",
+        "Secret123!",
+        lambda: "123456",
+        lambda _message: None,
+        existing_account_only=True,
+        totp_secret="JBSWY3DPEHPK3PXP",
+    )
+    assert result["registration_auth_mode"] == "password_totp"
+    assert calls == [("factor-1", "JBSWY3DPEHPK3PXP")]
+
+
+def test_perform_relogin_prefers_protocol_password_and_totp(monkeypatch):
+    captured = {}
+
+    def fake_protocol(**kwargs):
+        captured.update(kwargs)
+        return {
+            "email": kwargs["email"],
+            "access_token": "new-access",
+            "session_token": "new-session",
+            "account_id": "acct-1",
+            "profile": {"email": kwargs["email"]},
+            "registration_auth_mode": "password_totp",
+            "totp_enabled": True,
+            "mfa_enabled": True,
+        }
+
+    class BrowserBoom:
+        def __init__(self, **kwargs):
+            raise AssertionError("protocol success should not launch browser")
+
+    monkeypatch.setattr(
+        "platforms.chatgpt.protocol_login.perform_chatgpt_protocol_relogin",
+        fake_protocol,
+    )
+    monkeypatch.setattr("platforms.chatgpt.browser_register.ChatGPTBrowserRegister", BrowserBoom)
+    result = perform_chatgpt_relogin(
+        email="user@example.com",
+        password="Secret123!",
+        totp_secret="JBSWY3DPEHPK3PXP",
+        expected_account_id="acct-1",
+    )
+    assert captured["password"] == "Secret123!"
+    assert captured["totp_secret"] == "JBSWY3DPEHPK3PXP"
+    assert result["registration_auth_mode"] == "password_totp"
+    assert result["totp_enabled"] is True
+
+
+def test_perform_relogin_falls_back_to_browser_on_protocol_network_error(monkeypatch):
+    captured = {}
+
+    def fake_protocol(**kwargs):
+        raise RuntimeError("OpenAI 授权页 Cloudflare 验证超时")
+
+    class FakeWorker:
+        def __init__(self, **kwargs):
+            captured["init"] = kwargs
+
+        def run_isolated(self, email, password, *, password_provided):
+            return {
+                "access_token": "new-access",
+                "session_token": "new-session",
+                "account_id": "acct-1",
+                "profile": {"email": email},
+                "registration_auth_mode": "email_otp",
+            }
+
+    monkeypatch.setattr(
+        "platforms.chatgpt.protocol_login.perform_chatgpt_protocol_relogin",
+        fake_protocol,
+    )
+    monkeypatch.setattr("platforms.chatgpt.browser_register.ChatGPTBrowserRegister", FakeWorker)
+    result = perform_chatgpt_relogin(
+        email="user@example.com",
+        password="Secret123!",
+        headless=True,
+    )
+    assert captured["init"]["prefer_password_registration"] is True
+    assert result["access_token"] == "new-access"
+
+
+def test_protocol_login_methods_parser():
+    from platforms.chatgpt.protocol_login import _login_methods
+
+    assert _login_methods({
+        "page": {
+            "type": "email_otp_verification",
+            "payload": {"login_methods": [{"type": "passwordless_otp"}, {"type": "password"}]},
+        }
+    }) == {"passwordless_otp", "password"}
+    assert _login_methods({"page": {"type": "email_otp_verification"}}) == set()

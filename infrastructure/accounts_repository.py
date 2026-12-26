@@ -600,6 +600,9 @@ class AccountsRepository:
                     "account_source",
                     "import_method",
                     "registration_executor",
+                    "totp_enabled",
+                    "totp_setup_status",
+                    "totp_setup_error",
                 ):
                     if key in extra and key not in summary_updates:
                         summary_updates[key] = extra[key]
@@ -628,9 +631,13 @@ class AccountsRepository:
                     "codex_expires_at",
                     "codex_last_refresh",
                     "codex_auth_path",
+                    "totp_secret",
+                    "totp_pending_enrollment",
                 ):
                     if key in extra and key not in credential_updates:
                         credential_updates[key] = extra[key]
+                if "totp_secret" in credential_updates and str(credential_updates.get("totp_secret") or "").strip():
+                    summary_updates["mfa_enabled"] = True
                 primary_token = extra.get("primary_token")
                 if primary_token in (None, ""):
                     primary_token = extra.get("token")

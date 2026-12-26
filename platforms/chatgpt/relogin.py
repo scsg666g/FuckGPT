@@ -60,8 +60,17 @@ def classify_relogin_failure(exc: Exception) -> ReloginFailure:
         or "账号已禁用" in reason
     ):
         code = "account_deactivated"
+    elif (
+        "cloudflare" in lowered
+        or "just a moment" in lowered
+        or "挑战页" in reason
+        or "授权页" in reason
+    ):
+        code = "network_or_proxy"
     elif "密码" in reason or "password" in lowered or "credential" in lowered:
         code = "credentials_invalid"
+    elif "2fa" in lowered or "mfa" in lowered or "totp" in lowered:
+        code = "totp_missing" if ("缺少" in reason or "没有保存" in reason) else "mfa_failed"
     elif "验证码" in reason or "otp" in lowered or "邮箱" in reason or "mailbox" in lowered:
         code = "otp_unavailable" if "未" in reason or "不可用" in reason else "otp_failed"
     elif "代理" in reason or "proxy" in lowered or "network" in lowered or "网络" in reason:
@@ -140,6 +149,10 @@ def perform_chatgpt_relogin(
     cancel_check: Callable[[], bool] | None = None,
     log_fn: Callable[[str], None] = print,
     backend_config: BrowserBackendConfig | None = None,
+    totp_secret: str = "",
+    totp_pending: dict | None = None,
+    enable_2fa: bool = False,
+    login_mode: str = "auto",
 ) -> dict:
     """Log into one existing account and return validated replacement data."""
     if not str(email or "").strip():
@@ -149,6 +162,42 @@ def perform_chatgpt_relogin(
             ReloginFailure("credentials_missing", "既没有可用密码，也没有绑定可收验证码的邮箱")
         )
 
+    mode = str(login_mode or "auto").strip().lower()
+    if mode not in {"auto", "protocol", "browser"}:
+        mode = "auto"
+    protocol_failure: ChatGPTReloginError | None = None
+    if mode in {"auto", "protocol"} and str(password or "").strip():
+        try:
+            from platforms.chatgpt.protocol_login import perform_chatgpt_protocol_relogin
+
+            result = perform_chatgpt_protocol_relogin(
+                email=str(email).strip(),
+                password=str(password),
+                totp_secret=totp_secret,
+                totp_pending=totp_pending,
+                enable_2fa=enable_2fa,
+                proxy=proxy,
+                otp_callback=otp_callback,
+                cancel_check=cancel_check,
+                log_fn=log_fn,
+            )
+            return validate_relogin_result(
+                result,
+                expected_email=str(email).strip(),
+                expected_account_id=str(expected_account_id or "").strip(),
+            )
+        except Exception as exc:
+            failure = classify_relogin_failure(exc)
+            protocol_failure = ChatGPTReloginError(failure)
+            if mode == "protocol" or failure.code in {
+                "account_deactivated",
+                "credentials_invalid",
+                "totp_missing",
+            }:
+                raise protocol_failure from exc
+            if callable(log_fn):
+                log_fn(f"协议登录未完成，回退浏览器登录: {failure.message[:240]}")
+
     from platforms.chatgpt.browser_register import ChatGPTBrowserRegister
 
     worker = ChatGPTBrowserRegister(
@@ -157,6 +206,10 @@ def perform_chatgpt_relogin(
         otp_callback=otp_callback,
         keep_browser_open=keep_browser_open,
         existing_account_only=True,
+        enable_2fa=bool(enable_2fa),
+        totp_secret=str(totp_secret or ""),
+        totp_pending=dict(totp_pending) if isinstance(totp_pending, dict) else None,
+        prefer_password_registration=bool(str(password or "").strip()),
         cancel_check=cancel_check,
         log_fn=log_fn,
         backend_config=backend_config,
@@ -173,4 +226,6 @@ def perform_chatgpt_relogin(
             expected_account_id=str(expected_account_id or "").strip(),
         )
     except Exception as exc:
+        if protocol_failure is not None:
+            raise protocol_failure from exc
         raise ChatGPTReloginError(classify_relogin_failure(exc)) from exc

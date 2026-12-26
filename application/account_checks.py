@@ -24,6 +24,7 @@ class AccountChecksService:
         concurrency: int = 0,
         request_timeout_seconds: int = 0,
         relogin_invalid: bool = False,
+        relogin_all: bool = False,
         relogin_params: dict | None = None,
     ) -> dict:
         platform = platform or "chatgpt"
@@ -39,6 +40,7 @@ class AccountChecksService:
                 concurrency=concurrency or settings.concurrency,
                 request_timeout_seconds=request_timeout_seconds or settings.request_timeout_seconds,
                 relogin_invalid=relogin_invalid,
+                relogin_all=relogin_all,
                 relogin_params=relogin_params,
             )
             task_runtime.wake_up()
@@ -54,6 +56,7 @@ class AccountChecksService:
                 concurrency=concurrency,
                 request_timeout_seconds=request_timeout_seconds,
                 relogin_invalid=relogin_invalid,
+                relogin_all=relogin_all,
                 relogin_params=relogin_params,
             )
             task_runtime.wake_up()
@@ -77,6 +80,7 @@ class AccountChecksService:
             concurrency=concurrency,
             request_timeout_seconds=request_timeout_seconds,
             relogin_invalid=relogin_invalid,
+            relogin_all=relogin_all,
             relogin_params=relogin_params,
         )
         task_runtime.wake_up()

@@ -58,6 +58,8 @@ PLATFORM_CREDENTIAL_TYPES: dict[str, str] = {
     "wos_session": "token",
     "sso": "cookie",
     "sso_rw": "cookie",
+    "totp_secret": "secret",
+    "totp_pending_enrollment": "secret",
 }
 
 CODEX_CREDENTIAL_TYPES: dict[str, str] = {
@@ -243,7 +245,11 @@ def _is_sensitive_raw_key(key: str) -> bool:
     )
     if normalized.endswith(accounting_suffixes):
         return False
-    return normalized.endswith("_token") or "_token_" in normalized or "cookie" in normalized or "password" in normalized
+    if normalized in {"new_password", "current_password", "old_password", "confirm_password", "password_hash"}:
+        return True
+    if normalized.endswith("_password"):
+        return True
+    return normalized.endswith("_token") or "_token_" in normalized or "cookie" in normalized
 
 
 def _is_phone_raw_key(key: str) -> bool:
@@ -871,6 +877,13 @@ def _upsert_security(
         "deactivation_reason",
         "deactivation_error",
         "deactivation_detected_at",
+        "totp_setup_status",
+        "totp_setup_error",
+        "totp_enabled_at",
+        "last_login_at",
+        "last_login_status",
+        "last_login_auth_mode",
+        "last_login_failure_code",
     ):
         if key in summary:
             if summary.get(key) in (None, ""):
@@ -1063,12 +1076,29 @@ def _apply_structured_updates(
     if account_id <= 0:
         return
     payload = _safe_dict(summary)
+    credential_rows = list(credential_rows or [])
+    totp_secret_saved = any(
+        _text(row.get("key")) == "totp_secret" and row.get("value") not in (None, "")
+        for row in credential_rows
+        if isinstance(row, dict)
+    )
+    if totp_secret_saved:
+        payload["mfa_enabled"] = True
     credentials_touched = _upsert_credentials(
         session,
         account_id=account_id,
         platform=model.platform,
-        rows=credential_rows or [],
+        rows=credential_rows,
     )
+    if totp_secret_saved:
+        for pending_row in session.exec(
+            select(AccountAuthCredentialModel)
+            .where(AccountAuthCredentialModel.account_id == account_id)
+            .where(AccountAuthCredentialModel.scope == "platform")
+            .where(AccountAuthCredentialModel.key == "totp_pending_enrollment")
+        ).all():
+            session.delete(pending_row)
+        session.flush()
     usage_raw = _extract_usage_payload(payload)
     existing_status = session.get(AccountStatusModel, account_id)
     effective_lifecycle = _text(
@@ -1302,8 +1332,16 @@ def _synthesize_overview(graph: dict[str, Any]) -> dict[str, Any]:
             "deactivation_reason",
             "deactivation_error",
             "deactivation_detected_at",
+            "totp_setup_status",
+            "totp_setup_error",
+            "totp_enabled_at",
+            "password_reset_status",
+            "password_reset_error",
+            "password_reset_required",
+            "password_reset_at",
+            "email_verification_warning",
         ):
-            if security_raw.get(key):
+            if security_raw.get(key) not in (None, ""):
                 overview[key] = security_raw[key]
 
     if usage:
@@ -1472,6 +1510,8 @@ def sync_platform_account_graph(session: Session, model: AccountModel, account: 
         "security_raw",
         "last_error",
         "check_error",
+        "totp_setup_status",
+        "totp_setup_error",
     ):
         if key in extra:
             summary[key] = extra[key]
@@ -1685,6 +1725,8 @@ def build_account_view(
             platform_credentials.append(credential)
     platform_credential_keys = {_text(item.get("key")) for item in platform_credentials}
     platform_credential_types = {_text(item.get("credential_type")) for item in platform_credentials}
+    totp_enabled = "totp_secret" in platform_credential_keys
+    totp_pending = "totp_pending_enrollment" in platform_credential_keys
     platform_auth = {
         "has_primary_credential": any(bool(item.get("is_primary")) for item in platform_credentials),
         "has_access_token": bool(
@@ -1735,7 +1777,12 @@ def build_account_view(
         "security": {
             "phone_bound": bool(security.get("phone_bound")),
             "phone_number_masked": _mask_phone_number(security.get("phone_number_masked")),
-            "mfa_enabled": bool(security.get("mfa_enabled")),
+            "mfa_enabled": bool(security.get("mfa_enabled")) or totp_enabled,
+            "totp_enabled": totp_enabled,
+            "totp_pending": totp_pending,
+            "totp_setup_status": _text(security_raw.get("totp_setup_status"))
+            or ("enabled" if totp_enabled else ("pending" if totp_pending else "")),
+            "totp_setup_error": _text(security_raw.get("totp_setup_error")),
             "amr": _safe_list(security.get("amr")),
             "checked_at": serialize_datetime(security.get("checked_at")),
             "observed": bool(
@@ -1745,10 +1792,22 @@ def build_account_view(
                 or security_raw.get("profile")
                 or security.get("amr")
                 or security.get("phone_number_masked")
+                or totp_enabled
+                or totp_pending
             ),
             "account_source": _text(security_raw.get("account_source")),
             "import_method": _text(security_raw.get("import_method")),
             "registration_executor": _text(security_raw.get("registration_executor")),
+            "last_login_at": _text(security_raw.get("last_login_at")),
+            "last_login_status": _text(security_raw.get("last_login_status")),
+            "last_login_auth_mode": _text(security_raw.get("last_login_auth_mode")),
+            "last_login_failure_code": _text(security_raw.get("last_login_failure_code")),
+            "totp_enabled_at": _text(security_raw.get("totp_enabled_at")),
+            "password_reset_status": _text(security_raw.get("password_reset_status")),
+            "password_reset_error": _text(security_raw.get("password_reset_error")),
+            "password_reset_required": bool(security_raw.get("password_reset_required")),
+            "password_reset_at": _text(security_raw.get("password_reset_at")),
+            "email_verification_warning": _text(security_raw.get("email_verification_warning")),
             "deactivation_reason": _text(security_raw.get("deactivation_reason")),
             "deactivation_error": _text(security_raw.get("deactivation_error")),
             "deactivation_detected_at": _text(security_raw.get("deactivation_detected_at")),

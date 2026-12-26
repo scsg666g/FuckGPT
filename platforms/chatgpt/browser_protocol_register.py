@@ -135,11 +135,20 @@ def _browser_sentinel_headers(page, flow: str, log) -> dict[str, str]:
               if (!sdk || typeof sdk.token !== 'function') {
                 return { token: null, so: null, sdkMissing: true };
               }
-              const token = parse(await sdk.token(flow));
+              const withTimeout = (promise, ms, label) => Promise.race([
+                promise,
+                new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} timeout`)), ms)),
+              ]);
+              let token = null;
+              try {
+                token = parse(await withTimeout(Promise.resolve(sdk.token(flow)), 25000, 'sentinel token'));
+              } catch (error) {
+                return { token: null, so: null, timeout: String(error && error.message || error) };
+              }
               let so = null;
               if (typeof sdk.sessionObserverToken === 'function') {
                 try {
-                  const rawSo = await sdk.sessionObserverToken(flow);
+                  const rawSo = await withTimeout(Promise.resolve(sdk.sessionObserverToken(flow)), 12000, 'session observer');
                   so = parse(rawSo);
                 } catch {}
               }
@@ -151,6 +160,10 @@ def _browser_sentinel_headers(page, flow: str, log) -> dict[str, str]:
         if isinstance(result, dict) and result.get("sdkMissing"):
             if attempt < 3:
                 _wait_for_public_sentinel_sdk(page, log, timeout=10)
+                continue
+        if isinstance(result, dict) and result.get("timeout"):
+            if attempt < 3:
+                log(f"Browser Protocol Sentinel token 超时，重试 ({attempt}/3): {result.get('timeout')}")
                 continue
         token = result.get("token") if isinstance(result, dict) else None
         if isinstance(token, dict):

@@ -143,6 +143,8 @@ const CREDENTIAL_LABELS: Record<string, string> = {
   codex_access_token: 'Codex Access Token',
   codex_refresh_token: 'Codex Refresh Token',
   codex_id_token: 'Codex ID Token',
+  totp_secret: 'TOTP 2FA 密钥',
+  totp_pending_enrollment: 'TOTP 待确认密钥',
 }
 
 function credentialLabel(credential: AccountCredential) {
@@ -463,6 +465,11 @@ function getActionOptionLabel(paramKey: string, value: string) {
       proxy_service: '使用代理服务',
       follow_platform: '跟随 ChatGPT/Codex',
     },
+    login_mode: {
+      auto: '自动（优先协议密码+2FA）',
+      protocol: '协议密码+2FA',
+      browser: '浏览器登录',
+    },
   }
   return labels[paramKey]?.[value] || value
 }
@@ -493,6 +500,7 @@ function RegisterModal({
   const [platformProxyMode, setPlatformProxyMode] = useState('direct')
   const [platformProxyValue, setPlatformProxyValue] = useState('')
   const [preferPasswordRegistration, setPreferPasswordRegistration] = useState(true)
+  const [autoEnable2FA, setAutoEnable2FA] = useState(true)
   const [browserVisible, setBrowserVisible] = useState(false)
   const [autoCodexOAuth, setAutoCodexOAuth] = useState(false)
   const [codexOAuthMode, setCodexOAuthMode] = useState('browser')
@@ -624,6 +632,9 @@ function RegisterModal({
         codex_oauth_mode: codexOAuthMode,
         codex_oauth_browser_mode: codexOAuthBrowserMode,
         codex_oauth_keep_browser_open: keepCodexBrowserOpen,
+      }
+      if (platformMeta?.name === 'chatgpt') {
+        extra.enable_2fa_after_register = autoEnable2FA
       }
       if (platformMeta?.name === 'chatgpt' && selection.executorType !== 'protocol') {
         extra.prefer_password_registration = preferPasswordRegistration
@@ -779,6 +790,27 @@ function RegisterModal({
                         </span>
                         <span className="mt-1 block text-xs text-[var(--text-muted)]">
                           {t('accounts.browserVisibleHint')}
+                        </span>
+                      </span>
+                    </label>
+                  </div>
+                ) : null}
+
+                {platformMeta?.name === 'chatgpt' ? (
+                  <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-pane)]/45 px-4 py-3">
+                    <label className="flex cursor-pointer items-start gap-3">
+                      <input
+                        type="checkbox"
+                        checked={autoEnable2FA}
+                        onChange={(event) => setAutoEnable2FA(event.target.checked)}
+                        className="mt-0.5 h-4 w-4 accent-[var(--accent)]"
+                      />
+                      <span>
+                        <span className="block text-sm font-medium text-[var(--text-primary)]">
+                          注册成功后自动开启 2FA（TOTP）
+                        </span>
+                        <span className="mt-1 block text-xs text-[var(--text-muted)]">
+                          注册完成后直接绑定 TOTP 并保存密钥，后续可用邮箱+密码+2FA 登录刷新；即使开启失败也不会影响账号保存，可在账号操作中重试。
                         </span>
                       </span>
                     </label>
@@ -1176,9 +1208,10 @@ function RefreshCreditsOptionsModal({
   proxyLabel: string
   concurrency: number
   onClose: () => void
-  onSubmit: (options: { reloginInvalid: boolean }) => void
+  onSubmit: (options: { reloginInvalid: boolean; reloginAll: boolean }) => void
 }) {
   const [reloginInvalid, setReloginInvalid] = useState(false)
+  const [reloginAll, setReloginAll] = useState(false)
 
   return (
     <div className="dialog-backdrop" onClick={onClose}>
@@ -1218,24 +1251,40 @@ function RefreshCreditsOptionsModal({
               <div className="mt-1 break-all font-medium text-[var(--text-primary)]">{proxyLabel}</div>
             </div>
           </div>
+          {platformLabel === 'ChatGPT' ? (
+          <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-[var(--border)] bg-[var(--bg-card)] p-4 hover:bg-[var(--bg-hover)]/50">
+            <input
+              type="checkbox"
+              checked={reloginAll}
+              onChange={e => { setReloginAll(e.target.checked); if (e.target.checked) setReloginInvalid(false) }}
+              className="mt-0.5 h-4 w-4 accent-emerald-500"
+            />
+            <span>
+              <span className="block text-sm font-medium text-[var(--text-primary)]">全部使用邮箱+密码+2FA 重新登录刷新</span>
+              <span className="mt-1 block text-xs leading-5 text-[var(--text-muted)]">
+                对每个目标账号强制执行密码登录（已开启 2FA 时自动提交 TOTP 验证码），重新获取 Token 并刷新账号状态与额度；适用于已绑定 2FA 的账号批量刷新。
+              </span>
+            </span>
+          </label>
+          ) : null}
           <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-[var(--border)] bg-[var(--bg-card)] p-4 hover:bg-[var(--bg-hover)]/50">
             <input
               type="checkbox"
               checked={reloginInvalid}
-              onChange={e => setReloginInvalid(e.target.checked)}
+              onChange={e => { setReloginInvalid(e.target.checked); if (e.target.checked) setReloginAll(false) }}
               className="mt-0.5 h-4 w-4 accent-amber-500"
             />
             <span>
               <span className="block text-sm font-medium text-[var(--text-primary)]">检测到失效后自动重登</span>
               <span className="mt-1 block text-xs leading-5 text-[var(--text-muted)]">
-                只对本次刷新中检测为失效的账号触发浏览器重新登录。不开启时仅记录失效状态。
+                只对本次刷新中检测为失效的账号触发重新登录（同样支持自动提交 TOTP）。不开启时仅记录失效状态。
               </span>
             </span>
           </label>
         </div>
         <div className="flex items-center justify-end gap-2 border-t border-[var(--border)] px-6 py-4">
           <Button variant="outline" size="sm" onClick={onClose}>取消</Button>
-          <Button size="sm" onClick={() => onSubmit({ reloginInvalid })}>
+          <Button size="sm" onClick={() => onSubmit({ reloginInvalid, reloginAll })}>
             开始刷新
           </Button>
         </div>
@@ -1744,6 +1793,7 @@ function AccountCredentialPanel({ accountId }: { accountId: number }) {
   const visibleCredentials = credentials.filter(item => (
     item.value
     && item.credential_type !== 'identifier'
+    && item.key !== 'totp_pending_enrollment'
   ))
   const commonToken = selectCommonToken(credentials)
 
@@ -1883,6 +1933,13 @@ function DetailModal({ acc, onClose, onSave }: { acc: any; onClose: () => void; 
     || security?.phone_bound === true
     || security?.phone_number_masked
     || security?.mfa_enabled === true
+    || security?.totp_enabled === true
+    || security?.totp_pending === true
+    || security?.totp_setup_error
+    || security?.password_reset_status
+    || security?.password_reset_required === true
+    || security?.password_reset_error
+    || security?.email_verification_warning
     || amr.length > 0,
   )
   const cashierUrl = getSafeExternalUrl(subscription?.cashier_url)
@@ -2036,6 +2093,49 @@ function DetailModal({ acc, onClose, onSave }: { acc: any; onClose: () => void; 
                 label="MFA"
                 value={securityObserved ? booleanLabel(security?.mfa_enabled === true, '已启用', '未启用') : '未检测'}
               />
+              <AccountDetailField
+                label="TOTP 2FA 密钥"
+                value={security?.totp_enabled
+                  ? '已保存（详情页“登录凭证”中可查看/复制）'
+                  : security?.totp_pending
+                    ? '待确认（可在操作中重试开启）'
+                    : '未开启'}
+              />
+              <AccountDetailField
+                label="2FA 设置状态"
+                value={security?.totp_setup_status === 'succeeded' || security?.totp_enabled
+                  ? '已开启'
+                  : security?.totp_setup_status === 'failed'
+                    ? `失败${security?.totp_setup_error ? `：${security.totp_setup_error}` : ''}`
+                    : security?.totp_pending
+                      ? '待确认'
+                      : '未开启'}
+                wide={Boolean(security?.totp_setup_error)}
+              />
+              <AccountDetailField
+                label="密码重置"
+                value={security?.password_reset_status === 'succeeded'
+                  ? `已重置并通过密码+TOTP验证${security?.password_reset_at ? ` · ${formatOptionalDateTime(security.password_reset_at, language) || security.password_reset_at}` : ''}`
+                  : security?.password_reset_status === 'verify_failed'
+                    ? `密码已重置并保存，但验证失败：${security?.password_reset_error || '未知错误'}`
+                    : security?.password_reset_status === 'verify_pending'
+                      ? '新密码已保存，等待验证'
+                      : security?.password_reset_status === 'failed'
+                        ? `重置失败：${security?.password_reset_error || '未知错误'}`
+                        : security?.password_reset_required
+                          ? 'OpenAI 要求重置密码'
+                          : '未记录'}
+                wide={Boolean(security?.password_reset_error || security?.password_reset_required)}
+              />
+              {security?.email_verification_warning ? (
+                <AccountDetailField label="接码提醒" value={security.email_verification_warning} wide />
+              ) : null}
+              {security?.last_login_at ? (
+                <AccountDetailField
+                  label="最近登录刷新"
+                  value={`${formatOptionalDateTime(security.last_login_at, language) || security.last_login_at}${security?.last_login_auth_mode ? ` · ${security.last_login_auth_mode}` : ''}`}
+                />
+              ) : null}
               <AccountDetailField
                 label="认证方式 (AMR)"
                 value={amr.length > 0 ? amr.map(String).join(' · ') : '未记录'}
@@ -2457,6 +2557,7 @@ export default function Accounts() {
   const [deleteNotice, setDeleteNotice] = useState<{ message: string; error: boolean } | null>(null)
   const [batchRefreshing, setBatchRefreshing] = useState(false)
   const [batchCodexAuthorizing, setBatchCodexAuthorizing] = useState(false)
+  const [batchTwoFAEnabling, setBatchTwoFAEnabling] = useState(false)
   const [showRefreshOptions, setShowRefreshOptions] = useState(false)
   const [batchTask, setBatchTask] = useState<{ taskId: string; title: string } | null>(null)
   const [batchTaskStatus, setBatchTaskStatus] = useState<string | null>(null)
@@ -2701,7 +2802,7 @@ export default function Accounts() {
   const refreshProxyLabel = batchProxyMode === 'manual'
     ? `手动代理 ${batchProxyValue.trim() || '未填写'}`
     : (batchProxyMode === 'proxy_service' ? '代理服务' : '直连')
-  const startBatchRefresh = async ({ reloginInvalid }: { reloginInvalid: boolean }) => {
+  const startBatchRefresh = async ({ reloginInvalid, reloginAll }: { reloginInvalid: boolean; reloginAll: boolean }) => {
     setShowRefreshOptions(false)
     setBatchRefreshing(true)
     try {
@@ -2717,8 +2818,9 @@ export default function Accounts() {
           platform_proxy_mode: batchProxyMode,
           platform_proxy_value: batchProxyValue.trim(),
           concurrency: batchCodexConcurrency,
-          relogin_invalid: reloginInvalid,
-          relogin_params: reloginInvalid ? {
+          relogin_invalid: reloginInvalid && !reloginAll,
+          relogin_all: reloginAll,
+          relogin_params: (reloginInvalid || reloginAll) ? {
             browser_mode: 'headless',
             keep_browser_open: 'false',
             platform_proxy_mode: batchProxyMode,
@@ -2729,7 +2831,7 @@ export default function Accounts() {
       if (res?.task_id) {
         setBatchTask({
           taskId: res.task_id,
-          title: `${t('accounts.refreshAllCreditsTask', { platform: platformLabel })}${reloginInvalid ? ' + 失效重登' : ''} (${targetCount})`,
+          title: `${t('accounts.refreshAllCreditsTask', { platform: platformLabel })}${reloginAll ? ' + 密码+2FA重登刷新' : reloginInvalid ? ' + 失效重登' : ''} (${targetCount})`,
         })
         setBatchTaskStatus(null)
       } else {
@@ -2768,12 +2870,14 @@ export default function Accounts() {
             setBatchTaskStatus(null)
             setBatchRefreshing(false)
             setBatchCodexAuthorizing(false)
+            setBatchTwoFAEnabling(false)
             refresh()
           }}
           onDone={(status) => {
             setBatchTaskStatus(status)
             setBatchRefreshing(false)
             setBatchCodexAuthorizing(false)
+            setBatchTwoFAEnabling(false)
             refresh()
           }}
         />
@@ -2975,6 +3079,48 @@ export default function Accounts() {
                 </div>
               </>
             ) : null}
+            {tab === 'chatgpt' ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={batchTwoFAEnabling || batchRefreshing || batchCodexAuthorizing || loading || selectedCount === 0}
+              className="h-7 px-2.5 text-[var(--text-muted)] hover:text-emerald-500 hover:bg-emerald-500/10"
+              title="为已选账号开启 TOTP 2FA（已开启的账号会自动跳过）"
+              onClick={async () => {
+                if (selectedCount === 0) return
+                if (!window.confirm(`为已选 ${selectedCount} 个账号开启 2FA（TOTP）？\n\n将使用邮箱+密码重新登录并绑定 TOTP，已开启 2FA 的账号会自动跳过。`)) return
+                setBatchTwoFAEnabling(true)
+                try {
+                  const res = await apiFetch('/accounts/enable-2fa/batch', {
+                    method: 'POST',
+                    body: JSON.stringify({
+                      platform: tab,
+                      ids: [...selectedIds],
+                      params: {
+                        browser_mode: 'headless',
+                        keep_browser_open: 'false',
+                        platform_proxy_mode: batchProxyMode,
+                        platform_proxy_value: batchProxyValue.trim(),
+                      },
+                      concurrency: batchCodexConcurrency,
+                    }),
+                  })
+                  if (res?.task_id) {
+                    setBatchTask({ taskId: res.task_id, title: `批量开启 2FA (${selectedCount})` })
+                    setBatchTaskStatus(null)
+                  } else {
+                    setBatchTwoFAEnabling(false)
+                  }
+                } catch (e) {
+                  console.error(e)
+                  setBatchTwoFAEnabling(false)
+                }
+              }}
+            >
+              <ShieldCheck className={`mr-1 h-3.5 w-3.5 ${batchTwoFAEnabling ? 'animate-pulse' : ''}`} />
+              {batchTwoFAEnabling ? '开启中...' : `开启2FA(${selectedCount})`}
+            </Button>
+            ) : null}
             <Button
               variant="ghost"
               size="sm"
@@ -3149,6 +3295,7 @@ export default function Accounts() {
                 const accountPlan = getPlanName(acc)
                 const planBadge = accountPlan && accountPlan !== 'unknown' ? accountPlan : ''
                 const codexStatus = getCodexStatus(acc)
+                const accountSecurity = getAccountSecurity(acc)
                 const pushDelivery = getLatestPushDelivery(acc)
                 const pushDisplayTime = pushDelivery?.status === 'success'
                   ? pushDelivery?.pushed_at || pushDelivery?.last_attempt_at
@@ -3186,6 +3333,29 @@ export default function Accounts() {
                     }`}>
                       {phoneBinding.label}
                     </span>
+                    {accountSecurity?.totp_enabled || accountSecurity?.mfa_enabled ? (
+                      <span className="rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-500">
+                        2FA 已开启
+                      </span>
+                    ) : accountSecurity?.totp_pending ? (
+                      <span className="rounded border border-amber-500/25 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-500">
+                        2FA 待确认
+                      </span>
+                    ) : null}
+                    {accountSecurity?.password_reset_status === 'failed' || accountSecurity?.password_reset_status === 'verify_failed' ? (
+                      <span className="rounded border border-red-500/25 bg-red-500/10 px-1.5 py-0.5 text-[10px] font-medium text-red-500" title={accountSecurity?.password_reset_error || ''}>
+                        密码重置异常
+                      </span>
+                    ) : accountSecurity?.password_reset_required ? (
+                      <span className="rounded border border-amber-500/25 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-500">
+                        密码需重置
+                      </span>
+                    ) : null}
+                    {accountSecurity?.email_verification_warning ? (
+                      <span className="rounded border border-amber-500/25 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-500" title={accountSecurity.email_verification_warning}>
+                        接码提醒
+                      </span>
+                    ) : null}
                   </div>
                 </td>
                 <td className="overflow-hidden px-3 py-2.5 font-mono text-[13px] text-[var(--text-muted)] align-top">

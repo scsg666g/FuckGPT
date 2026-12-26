@@ -22,6 +22,7 @@ class AccountCheckAllRequest(BaseModel):
     concurrency: int = 0
     request_timeout_seconds: int = 0
     relogin_invalid: bool = False
+    relogin_all: bool = False
     relogin_params: dict = Field(default_factory=dict)
 
 
@@ -49,5 +50,6 @@ def check_all_accounts(body: AccountCheckAllRequest | None = None, platform: str
         concurrency=body.concurrency,
         request_timeout_seconds=body.request_timeout_seconds,
         relogin_invalid=body.relogin_invalid,
+        relogin_all=body.relogin_all,
         relogin_params=body.relogin_params,
     )

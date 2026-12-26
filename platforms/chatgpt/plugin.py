@@ -610,9 +610,19 @@ class ChatGPTPlatform(BasePlatform):
             "codex_id_token",
             "codex_expires_at",
             "codex_last_refresh",
+            "totp_secret",
+            "totp_pending_enrollment",
+            "totp_setup_status",
+            "totp_setup_error",
         ):
             if result.get(key) not in (None, ""):
-                extra[key] = result[key]
+                value = result[key]
+                if key == "totp_pending_enrollment" and isinstance(value, dict):
+                    value = json.dumps(value, separators=(",", ":"))
+                extra[key] = value
+        if result.get("totp_enabled") is True or result.get("mfa_enabled") is True:
+            extra["mfa_enabled"] = True
+            extra["totp_enabled"] = True
         if isinstance(result.get("post_codex_oauth"), dict):
             extra["post_codex_oauth"] = result["post_codex_oauth"]
         return RegistrationResult(
@@ -774,12 +784,22 @@ class ChatGPTPlatform(BasePlatform):
         ]
         return [
             {"id": "switch_account", "label": "切换到 Codex 桌面端", "params": []},
-            {"id": "relogin", "label": "重新登录",
+            {"id": "relogin", "label": "重新登录（密码+2FA 刷新）",
              "params": [
                  {"key": "browser_mode", "label": "浏览器模式", "type": "select", "options": ["headless", "headed"]},
                  {"key": "keep_browser_open", "label": "完成后保留浏览器窗口", "type": "select", "options": ["false", "true"]},
+                 {"key": "login_mode", "label": "登录方式", "type": "select", "options": ["auto", "protocol", "browser"]},
                  *proxy_params,
              ]},
+            {"id": "enable_2fa", "label": "开启 2FA（TOTP）",
+             "params": [
+                 {"key": "browser_mode", "label": "浏览器模式", "type": "select", "options": ["headless", "headed"]},
+                 {"key": "keep_browser_open", "label": "完成后保留浏览器窗口", "type": "select", "options": ["false", "true"]},
+                 {"key": "login_mode", "label": "登录方式", "type": "select", "options": ["auto", "protocol", "browser"]},
+                 *proxy_params,
+             ]},
+            {"id": "reset_password", "label": "重置密码（邮箱+2FA）",
+             "params": [*proxy_params]},
             {"id": "codex_oauth_authorize", "label": "Codex OAuth 授权",
              "params": [
                  {"key": "oauth_mode", "label": "授权模式", "type": "select", "options": ["browser", "browser_protocol", "protocol"]},
@@ -819,6 +839,130 @@ class ChatGPTPlatform(BasePlatform):
 
         return get_codex_desktop_state()
 
+    def _generate_reset_password(self) -> str:
+        import secrets
+        import string
+
+        chars = [
+            secrets.choice(string.ascii_letters + string.digits)
+            for _ in range(12)
+        ]
+        chars.extend(["A", "a", "2", "#"])
+        secrets.SystemRandom().shuffle(chars)
+        return "".join(chars)
+
+    def _persist_password_reset_state(
+        self,
+        *,
+        account: Account,
+        status: str,
+        error: str = "",
+        password: str | None = None,
+        reset_at: str = "",
+        required: bool = False,
+        extra_security: dict | None = None,
+    ) -> None:
+        account_id = int(getattr(account, "id", 0) or 0)
+        if account_id <= 0:
+            return
+        from datetime import datetime, timezone
+
+        from sqlmodel import Session
+
+        from core.account_graph import patch_account_graph
+        from core.db import AccountModel, engine
+
+        security_update = {
+            "password_reset_status": str(status or ""),
+            "password_reset_error": str(error or "")[:500],
+            "password_reset_required": bool(required),
+            "password_reset_at": str(reset_at or ""),
+        }
+        if isinstance(extra_security, dict):
+            security_update.update(extra_security)
+        with Session(engine) as session:
+            model = session.get(AccountModel, account_id)
+            if model is None or model.platform != account.platform:
+                return
+            if password is not None:
+                model.password = password
+                account.password = password
+            model.updated_at = datetime.now(timezone.utc)
+            patch_account_graph(
+                session,
+                model,
+                summary_updates={"security_raw": security_update},
+                credential_updates=None,
+            )
+            session.add(model)
+            session.commit()
+
+    def _build_reset_otp_callback(self, account: Account):
+        mailbox_proxy = str((self.config.extra or {}).get("mailbox_proxy") or "").strip() if self.config else ""
+        try:
+            from core.mailbox_store import MailboxStore
+
+            mailbox, mailbox_account, _mailbox_context = MailboxStore().resolve_mailbox_for_account(
+                platform="chatgpt",
+                account_id=int(getattr(account, "id", 0) or 0),
+                proxy=mailbox_proxy or None,
+                extra=self.config.extra if self.config else {},
+            )
+            if hasattr(mailbox, "set_cancel_checker"):
+                mailbox.set_cancel_checker(self.is_cancel_requested)
+            before_ids = mailbox.get_current_ids(mailbox_account)
+
+            def _reset_otp_callback():
+                self.raise_if_cancelled()
+                self.log("等待重置密码邮箱验证码...")
+                code = mailbox.wait_for_code(
+                    mailbox_account,
+                    keyword="",
+                    timeout=180,
+                    before_ids=before_ids,
+                )
+                self.raise_if_cancelled()
+                if code:
+                    self.log("重置密码验证码已获取")
+                return code
+
+            return _reset_otp_callback
+        except Exception as exc:
+            self.log(f"未绑定可用验证邮箱，无法重置密码: {exc}")
+            return None
+
+    def _persist_totp_pending_failure(self, *, account: Account, pending_raw, error: str) -> None:
+        account_id = int(getattr(account, "id", 0) or 0)
+        if account_id <= 0:
+            return
+        from sqlmodel import Session
+        from core.account_graph import patch_account_graph
+        from core.db import AccountModel, engine
+
+        pending_text = ""
+        if isinstance(pending_raw, dict) and pending_raw:
+            pending_text = json.dumps(pending_raw, separators=(",", ":"))
+        elif isinstance(pending_raw, str):
+            pending_text = pending_raw.strip()
+        credential_updates = {"totp_pending_enrollment": pending_text} if pending_text else None
+        with Session(engine) as session:
+            model = session.get(AccountModel, account_id)
+            if model is None or model.platform != account.platform:
+                return
+            patch_account_graph(
+                session,
+                model,
+                summary_updates={
+                    "security_raw": {
+                        "totp_setup_status": "failed",
+                        "totp_setup_error": str(error or "")[:500],
+                    }
+                },
+                credential_updates=credential_updates,
+            )
+            session.add(model)
+            session.commit()
+
     def _execute_platform_action(self, action_id: str, account: Account, params: dict) -> dict:
         """Handle ChatGPT-specific actions."""
         proxy = self.config.proxy if self.config else None
@@ -838,7 +982,221 @@ class ChatGPTPlatform(BasePlatform):
         a.user_id = account.user_id or ""
         a.account_id = extra.get("account_id") or extra.get("chatgpt_account_id") or account.user_id or ""
 
-        if action_id == "relogin":
+        if action_id == "reset_password":
+            from platforms.chatgpt.protocol_login import (
+                perform_chatgpt_password_add,
+                perform_chatgpt_password_reset,
+            )
+            from platforms.chatgpt.relogin import (
+                perform_chatgpt_relogin,
+                utcnow_iso,
+            )
+
+            if not account.email:
+                return {
+                    "ok": False,
+                    "error": "本地账号缺少邮箱，无法重置密码",
+                    "data": {"failure_code": "reset_missing_email", "password_reset_status": "failed"},
+                }
+            reset_at = utcnow_iso()
+            totp_secret = str(extra.get("totp_secret") or "").strip()
+            otp_callback = self._build_reset_otp_callback(account)
+            if not callable(otp_callback):
+                error = "账号未绑定可收码邮箱，无法完成重置密码邮箱验证"
+                self._persist_password_reset_state(
+                    account=account,
+                    status="failed",
+                    error=error,
+                    reset_at=reset_at,
+                    required=True,
+                )
+                return {
+                    "ok": False,
+                    "error": error,
+                    "data": {
+                        "failure_code": "reset_mailbox_missing",
+                        "password_reset_status": "failed",
+                        "password_reset_error": error[:500],
+                        "password_reset_at": reset_at,
+                        "password_reset_required": True,
+                    },
+                }
+            new_password = self._generate_reset_password()
+            reset_error = ""
+            force_add = str(params.get("password_reset_mode") or "").strip().lower() == "add"
+            if force_add:
+                reset_error = "invalid_auth_step: forced add-password mode"
+            else:
+                try:
+                    perform_chatgpt_password_reset(
+                        email=account.email,
+                        new_password=new_password,
+                        totp_secret=totp_secret,
+                        proxy=proxy,
+                        otp_callback=otp_callback,
+                        cancel_check=self.is_cancel_requested,
+                        log_fn=self.log,
+                    )
+                except Exception as exc:
+                    reset_error = str(exc) or "重置密码失败"
+            if reset_error:
+                lowered = reset_error.lower()
+                if any(
+                    marker in lowered
+                    for marker in ("invalid_auth_step", "invalid_state", "password_reset_required")
+                ):
+                    self.log("重置密码路径不可用，改用补设密码流程...")
+                    try:
+                        perform_chatgpt_password_add(
+                            email=account.email,
+                            new_password=new_password,
+                            totp_secret=totp_secret,
+                            proxy=proxy,
+                            otp_callback=otp_callback,
+                            cancel_check=self.is_cancel_requested,
+                            log_fn=self.log,
+                        )
+                        reset_error = ""
+                    except Exception as add_exc:
+                        reset_error = (
+                            f"重置失败: {reset_error[:180]}；补设失败: {str(add_exc)[:180]}"
+                        )
+                if reset_error:
+                    error = reset_error
+                    self._persist_password_reset_state(
+                        account=account,
+                        status="failed",
+                        error=error,
+                        reset_at=reset_at,
+                        required=True,
+                    )
+                    self.log(f"重置密码失败: {error[:240]}")
+                    return {
+                        "ok": False,
+                        "error": f"重置密码失败: {error[:300]}",
+                        "data": {
+                            "failure_code": "password_reset_failed",
+                            "password_reset_status": "failed",
+                            "password_reset_error": error[:500],
+                            "password_reset_at": reset_at,
+                            "password_reset_required": True,
+                        },
+                    }
+            # Save the new password immediately; subsequent verification must
+            # never risk losing the only working credential.
+            account.password = new_password
+            self._persist_password_reset_state(
+                account=account,
+                status="verify_pending",
+                error="",
+                password=new_password,
+                reset_at=reset_at,
+                required=False,
+            )
+            self.log("新密码已重置并保存，正在验证密码+TOTP刷新...")
+            try:
+                login_result = perform_chatgpt_relogin(
+                    email=account.email,
+                    password=new_password,
+                    expected_account_id=a.account_id,
+                    proxy=proxy,
+                    headless=True,
+                    otp_callback=None,
+                    keep_browser_open=False,
+                    cancel_check=self.is_cancel_requested,
+                    log_fn=self.log,
+                    totp_secret=totp_secret,
+                    login_mode="protocol",
+                    enable_2fa=False,
+                )
+                self.raise_if_cancelled()
+            except Exception as exc:
+                error = str(exc) or "新密码+TOTP 验证失败"
+                self._persist_password_reset_state(
+                    account=account,
+                    status="verify_failed",
+                    error=error,
+                    password=new_password,
+                    reset_at=reset_at,
+                    required=False,
+                    extra_security={
+                        "last_login_at": reset_at,
+                        "last_login_status": "failed",
+                        "last_login_error": error[:500],
+                    },
+                )
+                self.log(f"密码已重置并保存，但验证失败: {error[:240]}")
+                return {
+                    "ok": False,
+                    "error": f"密码已重置并保存，但新密码+2FA 验证失败: {error[:280]}",
+                    "data": {
+                        "failure_code": "password_reset_verify_failed",
+                        "password_reset_status": "verify_failed",
+                        "password_reset_error": error[:500],
+                        "password_reset_at": reset_at,
+                        "password_reset_required": False,
+                    },
+                }
+            now = utcnow_iso()
+            auth_mode = str((login_result or {}).get("registration_auth_mode") or "password_totp")
+            merged_extra = {
+                **dict(account.extra or {}),
+                **dict(login_result or {}),
+                "totp_setup_status": str((account.extra or {}).get("totp_setup_status") or "succeeded"),
+                "mfa_enabled": bool(totp_secret) or bool((account.extra or {}).get("mfa_enabled")),
+                "totp_enabled": bool(totp_secret) or bool((account.extra or {}).get("totp_enabled")),
+            }
+            security_raw = {
+                **dict((account.extra or {}).get("security_raw") or {}),
+                "password_reset_status": "succeeded",
+                "password_reset_error": "",
+                "password_reset_required": False,
+                "password_reset_at": reset_at,
+                "last_login_at": now,
+                "last_login_status": "succeeded",
+                "last_login_auth_mode": auth_mode,
+                "last_login_failure_code": "",
+                "last_login_error": "",
+                "email_verification_warning": str(
+                    (account.extra or {}).get("security_raw", {}).get("email_verification_warning")
+                    if isinstance((account.extra or {}).get("security_raw"), dict)
+                    else ""
+                )
+                or "该邮箱可能后续无法接码；请仅使用已保存的密码 + TOTP 2FA 刷新账号",
+            }
+            merged_extra["security_raw"] = security_raw
+            account.password = new_password
+            account.extra = merged_extra
+            account.token = str((login_result or {}).get("access_token") or account.token or "")
+            from sqlmodel import Session as _Session
+
+            from core.db import engine as _engine, save_account as _save_account
+
+            with _Session(_engine) as session:
+                _save_account(account, session=session)
+                session.commit()
+            self.log("密码重置成功，已保存新密码并通过密码+2FA刷新验证")
+            return {
+                "ok": True,
+                "data": {
+                    "message": "密码已重置并保存，已用新密码+2FA 验证刷新",
+                    "password_reset_status": "succeeded",
+                    "password_reset_required": False,
+                    "password_reset_at": reset_at,
+                    "registration_auth_mode": auth_mode,
+                    "totp_enabled": bool(totp_secret),
+                    "mfa_enabled": bool(totp_secret),
+                    "checked_at": now,
+                    "email": account.email,
+                    "account_id": (login_result or {}).get("account_id") or a.account_id,
+                    "profile": (login_result or {}).get("profile") or {},
+                    "access_token": (login_result or {}).get("access_token") or "",
+                    "session_token": (login_result or {}).get("session_token") or "",
+                    "cookies": (login_result or {}).get("cookies") or "",
+                    "email_verification_warning": security_raw.get("email_verification_warning", ""),
+                },
+            }
+        if action_id in {"relogin", "enable_2fa"}:
             from platforms.chatgpt.relogin import (
                 ChatGPTReloginError,
                 classify_relogin_failure,
@@ -853,6 +1211,30 @@ class ChatGPTPlatform(BasePlatform):
                     "error": failure.message,
                     "data": {"failure_code": failure.code, "failed_at": utcnow_iso()},
                 }
+
+            totp_secret = str(extra.get("totp_secret") or "").strip()
+            if action_id == "enable_2fa" and totp_secret:
+                return {
+                    "ok": True,
+                    "data": {
+                        "message": "账号已开启 2FA，无需重复设置",
+                        "totp_enabled": True,
+                        "mfa_enabled": True,
+                        "already_enabled": True,
+                        "checked_at": utcnow_iso(),
+                    },
+                }
+            raw_pending = extra.get("totp_pending_enrollment")
+            totp_pending = None
+            if isinstance(raw_pending, dict):
+                totp_pending = dict(raw_pending)
+            elif isinstance(raw_pending, str) and raw_pending.strip():
+                try:
+                    parsed_pending = json.loads(raw_pending)
+                    if isinstance(parsed_pending, dict):
+                        totp_pending = parsed_pending
+                except ValueError:
+                    totp_pending = None
 
             otp_callback = None
             try:
@@ -900,8 +1282,34 @@ class ChatGPTPlatform(BasePlatform):
                     keep_browser_open=keep_browser_open,
                     cancel_check=self.is_cancel_requested,
                     log_fn=self.log,
+                    totp_secret=totp_secret,
+                    totp_pending=totp_pending,
+                    enable_2fa=action_id == "enable_2fa",
+                    login_mode=str(params.get("login_mode") or "auto"),
                 )
                 self.raise_if_cancelled()
+                if action_id == "enable_2fa" and str(result.get("totp_setup_status") or "") == "failed":
+                    error_message = str(result.get("totp_setup_error") or "开启 2FA 失败")
+                    self._persist_totp_pending_failure(
+                        account=account,
+                        pending_raw=result.get("totp_pending_enrollment"),
+                        error=error_message,
+                    )
+                    self.log(f"开启 2FA 失败: {error_message[:200]}")
+                    return {
+                        "ok": False,
+                        "error": f"开启 2FA 失败: {error_message[:300]}",
+                        "data": {
+                            "failure_code": "totp_setup_failed",
+                            "failed_at": utcnow_iso(),
+                            "totp_enabled": False,
+                            "mfa_enabled": False,
+                        },
+                    }
+                if action_id == "enable_2fa":
+                    result["message"] = "账号 2FA 已开启，密钥已保存"
+                    result["totp_enabled"] = True
+                    result["mfa_enabled"] = True
                 return {"ok": True, "data": result}
             except ChatGPTReloginError as exc:
                 failure = exc.failure

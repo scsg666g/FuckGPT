@@ -243,7 +243,7 @@ class _SentinelBrowserRuntime:
     reused for the authorize handshake and every sentinel header.
     """
 
-    _BLOCKED_RESOURCE_TYPES = frozenset({"image", "media", "font"})
+    _BLOCKED_RESOURCE_TYPES = frozenset({"image", "media", "font", "stylesheet"})
     _BLOCKED_HOST_SUFFIXES = (
         "cdn.oaistatic.com",
         "ab.chatgpt.com",
@@ -566,6 +566,7 @@ class _SentinelBrowserRuntime:
         self._log("使用浏览器上下文初始化注册授权会话...")
         csrf_url = f"{CHATGPT_APP}/api/auth/csrf"
         csrf_token = ""
+        self._strict_asset_blocking = True
         for attempt in range(1, 4):
             try:
                 _goto_with_retry(
@@ -589,6 +590,7 @@ class _SentinelBrowserRuntime:
         self._log("已获取 CSRF token")
 
         self._log(f"提交邮箱: {email}")
+        self._strict_asset_blocking = False
         authorize_url = _start_browser_signin(self._page, email, self._device_id, csrf_token)
         if not authorize_url:
             raise _transient_auth_error(
@@ -889,12 +891,14 @@ class ChatGPTProtocolRegister:
         impersonate: str = "chrome136",
         session=None,
         sentinel_runtime: bool = True,
+        enable_2fa: bool = False,
     ):
         self.proxy = str(proxy or "").strip() or None
         self.otp_callback = otp_callback
         self.log = log_fn or (lambda _message: None)
         self.cancel_check = cancel_check or (lambda: False)
         self.sentinel_runtime = bool(sentinel_runtime)
+        self.enable_2fa = bool(enable_2fa)
         self._auth_page_url = ""
         if session is None:
             kwargs = {"impersonate": impersonate, "timeout": 60}
@@ -1241,6 +1245,25 @@ class ChatGPTProtocolRegister:
             "profile": account,
             "expires_at": payload.get("expires") or "",
         }
+
+    def _totp_request(self, access_token: str):
+        def request(method, url, headers, payload):
+            request_headers = {"user-agent": self.user_agent, **dict(headers or {})}
+            body = None if payload is None else json.dumps(payload, separators=(",", ":"))
+            response = self.session.request(
+                method,
+                url,
+                headers=request_headers,
+                data=body,
+                timeout=30,
+            )
+            try:
+                parsed = response.json()
+            except Exception:
+                parsed = None
+            return int(getattr(response, "status_code", 0) or 0), parsed, str(getattr(response, "text", "") or "")
+
+        return request
 
     def run(self, *, email: str, password: str) -> dict:
         if not str(email or "").strip():

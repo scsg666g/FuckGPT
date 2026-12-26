@@ -415,6 +415,7 @@ def create_account_check_all_task(
     request_timeout_seconds: int = 0,
     automatic: bool = False,
     relogin_invalid: bool = False,
+    relogin_all: bool = False,
     relogin_params: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     normalized_ids = [int(item) for item in account_ids or [] if int(item or 0) > 0]
@@ -431,6 +432,9 @@ def create_account_check_all_task(
         payload["automatic"] = True
     if relogin_invalid:
         payload["relogin_invalid"] = True
+    if relogin_all:
+        payload["relogin_all"] = True
+    if relogin_invalid or relogin_all:
         payload["relogin_params"] = dict(relogin_params or {})
     progress_total = max(int(limit or 50), 1)
     if account_ids is not None:
@@ -493,6 +497,7 @@ def create_relogin_batch_task(
     account_ids: list[int],
     params: dict[str, Any] | None = None,
     concurrency: int = 1,
+    action_id: str = "relogin",
 ) -> dict[str, Any]:
     normalized_ids = [int(item) for item in account_ids or [] if int(item or 0) > 0]
     return create_task(
@@ -501,7 +506,7 @@ def create_relogin_batch_task(
         payload={
             "platform": platform or "chatgpt",
             "account_ids": normalized_ids,
-            "action_id": "relogin",
+            "action_id": str(action_id or "relogin"),
             "params": dict(params or {}),
             "concurrency": int(concurrency or 1),
         },
@@ -1368,9 +1373,14 @@ def _safe_relogin_result_data(data: Any) -> dict[str, Any]:
         "account_id",
         "registration_auth_mode",
         "checked_at",
+        "last_login_at",
         "last_login_status",
         "failure_code",
         "failed_at",
+        "totp_enabled",
+        "mfa_enabled",
+        "already_enabled",
+        "totp_setup_status",
     }
     return {key: data.get(key) for key in allowed_keys if data.get(key) not in (None, "")}
 
@@ -1398,6 +1408,7 @@ def _persist_relogin_action_failure(
     platform: str,
     account_id: int,
     exc: Exception,
+    action_id: str = "relogin",
 ) -> str:
     from platforms.chatgpt.relogin import classify_relogin_failure, utcnow_iso
 
@@ -1405,7 +1416,7 @@ def _persist_relogin_action_failure(
     persist_action_failure(
         platform=platform,
         account_id=account_id,
-        action_id="relogin",
+        action_id=action_id,
         error=failure.message,
         data={"failure_code": failure.code, "failed_at": utcnow_iso()},
     )
@@ -1420,15 +1431,17 @@ def _execute_relogin_for_account(
     params: dict[str, Any],
     logger: TaskLogger,
     scope_id: str,
+    action_id: str = "relogin",
 ) -> dict[str, Any]:
     if logger.is_cancel_requested():
         return {"account_id": account_id, "email": email, "cancelled": True}
+    action_label = "开启 2FA" if action_id == "enable_2fa" else "重新登录"
     try:
-        logger.log(f"{email}: 开始重新登录")
+        logger.log(f"{email}: 开始{action_label}")
         result = _execute_runtime_action_with_worker_proxy(
             platform=platform,
             account_id=account_id,
-            action_id="relogin",
+            action_id=action_id,
             params=params,
             logger=logger,
             scope_id=scope_id,
@@ -1443,9 +1456,10 @@ def _execute_relogin_for_account(
                     platform=platform,
                     account_id=account_id,
                     exc=RuntimeError(error),
+                    action_id=action_id,
                 )
             logger.record_error(error)
-            logger.log(_relogin_failure_log_message(email, "重新登录失败", error, data), level="error")
+            logger.log(_relogin_failure_log_message(email, f"{action_label}失败", error, data), level="error")
             return {
                 "account_id": account_id,
                 "email": email,
@@ -1460,7 +1474,7 @@ def _execute_relogin_for_account(
             scope_id=scope_id,
         )
         logger.record_success()
-        logger.log(f"{email}: 重新登录完成")
+        logger.log(f"{email}: {action_label}完成")
         return {
             "account_id": account_id,
             "email": email,
@@ -1473,9 +1487,10 @@ def _execute_relogin_for_account(
             platform=platform,
             account_id=account_id,
             exc=exc,
+            action_id=action_id,
         )
         logger.record_error(error)
-        logger.log(_relogin_failure_log_message(email, "重新登录异常", error), level="error")
+        logger.log(_relogin_failure_log_message(email, f"{action_label}异常", error), level="error")
         return {"account_id": account_id, "email": email, "ok": False, "error": error}
 
 
@@ -1492,6 +1507,7 @@ def _execute_configured_account_check_task(payload: dict[str, Any], logger: Task
     request_timeout = min(max(int(payload.get("request_timeout_seconds") or settings.request_timeout_seconds), 5), 300)
     account_ids = [int(item) for item in payload.get("account_ids", []) if int(item or 0) > 0]
     relogin_invalid = bool(payload.get("relogin_invalid"))
+    relogin_all = bool(payload.get("relogin_all"))
 
     with Session(engine) as session:
         q = select(AccountModel)
@@ -1525,7 +1541,7 @@ def _execute_configured_account_check_task(payload: dict[str, Any], logger: Task
         logger.finish(TASK_STATUS_FAILED, error="手动代理模式需要填写代理 URL")
         return
     relogin_params = dict(payload.get("relogin_params") or {})
-    if relogin_invalid:
+    if relogin_invalid or relogin_all:
         if not relogin_params.get("browser_mode"):
             relogin_params["browser_mode"] = "headless"
         if not relogin_params.get("keep_browser_open"):
@@ -1536,7 +1552,7 @@ def _execute_configured_account_check_task(payload: dict[str, Any], logger: Task
 
     task_id = str(logger.task_id or "")
     proxy_policy = WorkerProxyPolicy.load()
-    relogin_note = "，失效后重登" if relogin_invalid else ""
+    relogin_note = "，全部密码+2FA重登刷新" if relogin_all else ("，失效后重登" if relogin_invalid else "")
     logger.log(f"账号有效性检测: {total} 个，并发 {concurrency}，请求超时 {request_timeout}s，代理 {proxy_mode}{relogin_note}")
 
     def _check_one(model: AccountModel) -> dict[str, Any]:
@@ -1589,6 +1605,7 @@ def _execute_configured_account_check_task(payload: dict[str, Any], logger: Task
                     check_state=check_state,
                     relogin=relogin_account,
                     relogin_invalid=relogin_invalid,
+                    relogin_all=relogin_all,
                     log_fn=logger.log,
                     label=f"{email}: ",
                 )
@@ -1791,6 +1808,118 @@ def _sleep_cancelable(seconds: float, cancel_check: Callable[[], bool]) -> bool:
             return True
         time.sleep(min(0.2, max(deadline - time.monotonic(), 0.0)))
     return bool(cancel_check())
+
+
+def _post_registration_enable_2fa(
+    platform,
+    account,
+    *,
+    saved_account_id: int,
+    logger: TaskLogger,
+) -> None:
+    """Enable TOTP after a real password login so password stays usable.
+
+    Binding TOTP directly on the fresh signup session made OpenAI require a
+    password reset on the next login.  Running the existing ``enable_2fa``
+    action first verifies the ChatGPT password and then enrolls TOTP, leaving
+    the account refreshable with password + TOTP only.
+    """
+    try:
+        if logger.is_cancel_requested():
+            return
+        logger.log(f"{account.email} 注册后执行密码验证并开启 2FA...")
+        setattr(account, "id", int(saved_account_id or 0))
+        result = platform.execute_action(
+            "enable_2fa",
+            account,
+            {
+                "browser_mode": "headless",
+                "keep_browser_open": "false",
+                "login_mode": "protocol",
+            },
+        )
+        if logger.is_cancel_requested():
+            return
+        data = result.get("data") if isinstance(result, dict) else None
+        if isinstance(result, dict) and result.get("ok") and isinstance(data, dict):
+            now = _utcnow().isoformat().replace("+00:00", "Z")
+            merged_extra = {
+                **dict(account.extra or {}),
+                **dict(data),
+                "totp_setup_status": "succeeded",
+                "totp_setup_error": "",
+                "totp_enabled": True,
+                "mfa_enabled": True,
+            }
+            security_raw = dict(merged_extra.get("security_raw") or {})
+            security_raw.update(
+                {
+                    "totp_setup_status": "succeeded",
+                    "totp_setup_error": "",
+                    "totp_enabled_at": now,
+                    "last_login_at": now,
+                    "last_login_status": "succeeded",
+                    "last_login_auth_mode": str(
+                        data.get("registration_auth_mode") or "password"
+                    ),
+                    "last_login_failure_code": "",
+                }
+            )
+            merged_extra["security_raw"] = security_raw
+            account.extra = merged_extra
+            account.token = str(data.get("access_token") or account.token or "")
+            with Session(engine) as update_session:
+                save_account(account, session=update_session)
+                update_session.commit()
+            logger.log(f"{account.email} 2FA 已开启并完成密码登录校验")
+            return
+        error = ""
+        if isinstance(result, dict):
+            error = str(result.get("error") or result.get("data") or "开启 2FA 失败")
+        else:
+            error = "开启 2FA 返回格式无效"
+        logger.log(
+            f"{account.email} 注册成功，但自动开启 2FA 失败: {error[:240]}",
+            level="warning",
+        )
+        with Session(engine) as update_session:
+            model = update_session.get(AccountModel, int(saved_account_id or 0))
+            if model is not None:
+                patch_account_graph(
+                    update_session,
+                    model,
+                    summary_updates={
+                        "security_raw": {
+                            "totp_setup_status": "failed",
+                            "totp_setup_error": error[:500],
+                        }
+                    },
+                )
+                update_session.add(model)
+                update_session.commit()
+    except Exception as exc:
+        logger.log(
+            f"{account.email} 注册成功，但自动开启 2FA 异常: {str(exc)[:240]}",
+            level="warning",
+        )
+        try:
+            with Session(engine) as update_session:
+                model = update_session.get(AccountModel, int(saved_account_id or 0))
+                if model is not None:
+                    patch_account_graph(
+                        update_session,
+                        model,
+                        summary_updates={
+                            "security_raw": {
+                                "totp_setup_status": "failed",
+                                "totp_setup_error": str(exc)[:500],
+                            }
+                        },
+                    )
+                    update_session.add(model)
+                    update_session.commit()
+        except Exception:
+            pass
 
 
 def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
@@ -2250,6 +2379,26 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                 allocation_succeeded = True
             if proxy_lease is not None:
                 proxy_lease.report_success()
+            auto_enable_2fa_enabled = str(extra.get("enable_2fa_after_register") or "").strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+                "是",
+                "开启",
+                "启用",
+            }
+            if (
+                auto_enable_2fa_enabled
+                and not (account.extra or {}).get("totp_secret")
+                and not (account.extra or {}).get("totp_enabled")
+            ):
+                _post_registration_enable_2fa(
+                    platform,
+                    account,
+                    saved_account_id=saved_account_id,
+                    logger=logger,
+                )
             post_codex_oauth = dict((account.extra or {}).get("post_codex_oauth") or {})
             auto_codex_oauth_enabled = str(extra.get("auto_codex_oauth_after_register") or "").strip().lower() in {
                 "1",
@@ -2726,12 +2875,16 @@ def _execute_relogin_batch_task(payload: dict[str, Any], logger: TaskLogger) -> 
         if int(item or 0) > 0
     ]
     params = dict(payload.get("params") or {})
+    action_id = str(payload.get("action_id") or "relogin")
+    if action_id not in {"relogin", "enable_2fa"}:
+        action_id = "relogin"
     if not params.get("browser_mode"):
         params["browser_mode"] = "headless"
     if not params.get("keep_browser_open"):
         params["keep_browser_open"] = "false"
     concurrency = _relogin_batch_concurrency(payload.get("concurrency", 1), len(account_ids))
     task_id = str(getattr(logger, "task_id", "") or "")
+    batch_label = "批量开启 2FA" if action_id == "enable_2fa" else "批量重新登录"
 
     with Session(engine) as session:
         records = session.exec(
@@ -2744,7 +2897,7 @@ def _execute_relogin_batch_task(payload: dict[str, Any], logger: TaskLogger) -> 
     accounts = [by_id[item] for item in account_ids if item in by_id]
     total = len(accounts)
     logger.set_progress(0, total)
-    logger.log(f"批量重新登录: {total} 个账号，并发 {concurrency}")
+    logger.log(f"{batch_label}: {total} 个账号，并发 {concurrency}")
     if total == 0:
         logger.set_result_data({"success": 0, "fail": 0, "accounts": []})
         logger.finish(TASK_STATUS_SUCCEEDED)
@@ -2762,6 +2915,7 @@ def _execute_relogin_batch_task(payload: dict[str, Any], logger: TaskLogger) -> 
                 params=params,
                 logger=logger,
                 scope_id=task_id,
+                action_id=action_id,
             )
         finally:
             logger.clear_subtask()
@@ -2829,7 +2983,7 @@ def _execute_relogin_batch_task(payload: dict[str, Any], logger: TaskLogger) -> 
         "accounts": results,
     }
     logger.set_result_data(result_data)
-    logger.log(f"批量重新登录完成: 成功 {success} 个, 失败 {len(errors)} 个", event_type="summary")
+    logger.log(f"{batch_label}完成: 成功 {success} 个, 失败 {len(errors)} 个", event_type="summary")
     final_status = TASK_STATUS_FAILED if errors and success == 0 else TASK_STATUS_SUCCEEDED
     logger.finish(final_status, error=errors[0] if final_status == TASK_STATUS_FAILED else "")
 

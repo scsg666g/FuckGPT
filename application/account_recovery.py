@@ -81,22 +81,30 @@ def check_and_recover_account(
     check_state: Callable[[], AccountStateSnapshot],
     relogin: Callable[[], AccountReloginResult],
     relogin_invalid: bool,
+    relogin_all: bool = False,
     log_fn: LogFn | None = None,
     label: str = "账号",
 ) -> AccountRecoveryOutcome:
     """Refresh one account and repair an explicitly invalid login once.
 
-    An unavailable or indeterminate check never starts a browser.  Callers can
-    provide their own state persistence and log sink while sharing the exact
-    invalid-login recovery decision and result contract.
+    When ``relogin_all`` is true the account is logged in again through
+    password + TOTP first, then checked again; this is the explicit
+    "邮箱+密码+2FA 重登刷新" path.  Otherwise a check must report the login
+    as explicitly invalid before a browser login is started.
     """
-    initial = check_state()
+    if relogin_all:
+        initial = AccountStateSnapshot(ok=True, valid=None)
+    else:
+        initial = check_state()
     outcome = AccountRecoveryOutcome(initial=initial, final=initial)
-    if not relogin_invalid or not initial.ok or initial.valid is not False:
+    if relogin_all:
+        outcome.relogin_attempted = True
+        _emit(log_fn, f"{label}开始使用邮箱+密码+2FA 重新登录刷新", level="warning")
+    elif not relogin_invalid or not initial.ok or initial.valid is not False:
         return outcome
-
-    outcome.relogin_attempted = True
-    _emit(log_fn, f"{label}检测发现账号登录已失效，开始自动重新登录", level="warning")
+    else:
+        outcome.relogin_attempted = True
+        _emit(log_fn, f"{label}检测发现账号登录已失效，开始自动重新登录", level="warning")
     try:
         relogin_result = relogin()
     except Exception as exc:  # noqa: BLE001 - normalize reusable action failures.

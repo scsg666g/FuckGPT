@@ -63,6 +63,8 @@ PERSISTED_ACTION_DATA_KEYS = {
     "codex_expires_at",
     "codex_last_refresh",
     "codex_auth_path",
+    "totp_secret",
+    "totp_pending_enrollment",
 }
 
 STATEFUL_ACTION_IDS = {"get_account_state", "switch_account", "query_state", "switch_desktop"}
@@ -196,6 +198,9 @@ def _is_sensitive_result_key(key: Any) -> bool:
         "sso",
         "sso_rw",
         "wos_session",
+        "totp_pending",
+        "totp_pending_enrollment",
+        "new_password",
     }:
         return True
     if compact in {
@@ -212,7 +217,8 @@ def _is_sensitive_result_key(key: Any) -> bool:
         normalized.endswith("_token")
         or "_token_" in normalized
         or "cookie" in normalized
-        or "password" in normalized
+        or normalized in {"new_password", "current_password", "old_password", "confirm_password", "password_hash"}
+        or normalized.endswith("_password")
         or normalized.endswith("_secret")
     )
 
@@ -543,6 +549,93 @@ def _persist_action_result(command: ActionExecutionCommand, result: dict[str, An
             error = str(result.get("error") or data.get("error") or "账号状态查询失败")
             if error != "任务已取消":
                 summary_updates = {"checked_at": _utcnow_iso(), "last_error": error}
+    elif command.action_id == "enable_2fa":
+        event_at = str(data.get("checked_at") or data.get("failed_at") or _utcnow_iso())
+        if action_ok and data.get("already_enabled"):
+            summary_updates = {
+                "checked_at": event_at,
+                "mfa_enabled": True,
+                "security_raw": {
+                    "totp_setup_status": "succeeded",
+                    "totp_setup_error": "",
+                },
+            }
+        elif action_ok:
+            profile = data.get("profile") if isinstance(data.get("profile"), dict) else {}
+            auth_mode = str(data.get("registration_auth_mode") or "password_totp").strip()
+            summary_updates = {
+                "checked_at": event_at,
+                "valid": True,
+                "last_error": "",
+                "mfa_enabled": True,
+                "remote_email": data.get("remote_email") or profile.get("email") or "",
+                "profile": profile,
+                "registration_auth_mode": auth_mode,
+                "security_raw": {
+                    "totp_setup_status": "succeeded",
+                    "totp_setup_error": "",
+                    "totp_enabled_at": event_at,
+                    "last_login_at": event_at,
+                    "last_login_status": "succeeded",
+                    "last_login_auth_mode": auth_mode,
+                    "last_login_failure_code": "",
+                    "deactivation_reason": "",
+                    "deactivation_error": "",
+                    "deactivation_detected_at": "",
+                },
+            }
+        else:
+            error = str(result.get("error") or data.get("error") or "开启 2FA 失败")
+            summary_updates = {
+                "checked_at": event_at,
+                "security_raw": {
+                    "totp_setup_status": "failed",
+                    "totp_setup_error": error,
+                },
+            }
+    elif command.action_id == "reset_password":
+        event_at = str(data.get("password_reset_at") or data.get("checked_at") or _utcnow_iso())
+        reset_status = str(
+            data.get("password_reset_status") or ("succeeded" if action_ok else "failed")
+        ).strip()
+        if action_ok:
+            profile = data.get("profile") if isinstance(data.get("profile"), dict) else {}
+            auth_mode = str(data.get("registration_auth_mode") or "password_totp").strip()
+            security_raw = {
+                "password_reset_status": "succeeded",
+                "password_reset_error": "",
+                "password_reset_required": False,
+                "password_reset_at": event_at,
+                "last_login_at": event_at,
+                "last_login_status": "succeeded",
+                "last_login_auth_mode": auth_mode,
+                "last_login_failure_code": "",
+                "last_login_error": "",
+            }
+            if data.get("email_verification_warning"):
+                security_raw["email_verification_warning"] = str(data.get("email_verification_warning"))
+            summary_updates = {
+                "checked_at": event_at,
+                "valid": True,
+                "last_error": "",
+                "remote_email": data.get("email") or profile.get("email") or "",
+                "profile": profile,
+                "registration_auth_mode": auth_mode,
+                "security_raw": security_raw,
+            }
+            if data.get("mfa_enabled") is True or data.get("totp_enabled") is True:
+                summary_updates["mfa_enabled"] = True
+        else:
+            error = str(result.get("error") or data.get("error") or "重置密码失败")
+            summary_updates = {
+                "checked_at": event_at,
+                "security_raw": {
+                    "password_reset_status": reset_status,
+                    "password_reset_error": str(data.get("password_reset_error") or error)[:500],
+                    "password_reset_at": event_at,
+                    "password_reset_required": bool(data.get("password_reset_required", False)),
+                },
+            }
     elif command.action_id in RELOGIN_ACTION_IDS:
         event_at = str(data.get("checked_at") or data.get("failed_at") or _utcnow_iso())
         if action_ok:
@@ -565,6 +658,12 @@ def _persist_action_result(command: ActionExecutionCommand, result: dict[str, An
                     "deactivation_detected_at": "",
                 },
             }
+            if data.get("totp_enabled") is True or data.get("mfa_enabled") is True:
+                summary_updates["mfa_enabled"] = True
+                summary_updates["security_raw"]["totp_setup_status"] = str(
+                    data.get("totp_setup_status") or "succeeded"
+                )
+                summary_updates["security_raw"]["totp_setup_error"] = ""
         else:
             error = str(result.get("error") or data.get("error") or "重新登录失败")
             failure_code = str(data.get("failure_code") or "").strip() or (
@@ -620,7 +719,7 @@ def _persist_action_result(command: ActionExecutionCommand, result: dict[str, An
                 else None
             ),
         )
-        if command.action_id in RELOGIN_ACTION_IDS and action_ok:
+        if command.action_id in RELOGIN_ACTION_IDS | {"enable_2fa", "reset_password"} and action_ok:
             remote_account_id = str(data.get("account_id") or "").strip()
             if remote_account_id:
                 model.user_id = remote_account_id

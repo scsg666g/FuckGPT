@@ -16,6 +16,7 @@ from camoufox.sync_api import Camoufox
 from core.camoufox_prefs import LEAN_CAMOUFOX_PREFS
 
 from .._browser_backend import BrowserBackendConfig, keep_browser_context_open, open_browser_backend
+from core.totp import normalize_secret, totp_code
 from .constants import (
     OPENAI_AUTH,
     CHATGPT_APP,
@@ -26,6 +27,7 @@ from .constants import (
     SENTINEL_BASE,
     OAUTH_CONSENT_FORM_SELECTOR,
 )
+from .mfa import TotpSetupError, setup_totp
 
 
 CAMOUFOX_VISIBLE_WINDOW_SIZE = (1280, 720)
@@ -1924,6 +1926,8 @@ def _infer_page_type(data: dict | None, current_url: str = "") -> str:
         return "create_account_password"
     if "email-verification" in url or "email-otp" in url:
         return "email_otp_verification"
+    if "/mfa-challenge" in url or "/mfa_challenge" in url:
+        return "mfa_challenge"
     if "about-you" in url:
         return "about_you"
     if "log-in/password" in url:
@@ -2379,7 +2383,8 @@ def _submit_oauth_password_direct(page, password: str, log) -> dict:
         state = _derive_registration_state_from_page(page)
         page_type = str(state.get("page_type") or "")
         if page_type in {"email_otp_verification", "about_you", "consent", "workspace_selection",
-                         "organization_selection", "add_phone", "oauth_callback", "chatgpt_home", "external_url"}:
+                         "organization_selection", "add_phone", "oauth_callback", "chatgpt_home",
+                         "external_url", "mfa_challenge"}:
             return {"ok": True, "status": 200, "url": current_url, "data": None, "text": ""}
         if "code=" in current_url:
             return {"ok": True, "status": 200, "url": current_url, "data": None, "text": ""}
@@ -2423,7 +2428,8 @@ def _submit_password_via_page(page, password: str, log) -> dict:
         last_url = current_url or last_url
         state = _derive_registration_state_from_page(page)
         page_type = str(state.get("page_type") or "")
-        if page_type in {"email_otp_verification", "about_you", "add_phone", "oauth_callback", "chatgpt_home"}:
+        if page_type in {"email_otp_verification", "about_you", "add_phone", "oauth_callback",
+                         "chatgpt_home", "mfa_challenge"}:
             return {"ok": True, "status": 200, "url": current_url, "data": None, "text": ""}
         if current_url != start_url and page_type and page_type not in {"create_account_password", "login_password"}:
             return {"ok": True, "status": 200, "url": current_url, "data": None, "text": ""}
@@ -3608,6 +3614,81 @@ def _probe_password_registration_page(page, state: dict, log) -> dict:
     return _derive_registration_state_from_page(page)
 
 
+def _extract_mfa_factor_id(state: dict, page=None) -> str:
+    payload = state.get("payload") if isinstance(state.get("payload"), dict) else {}
+    raw = state.get("raw") if isinstance(state.get("raw"), dict) else {}
+    sources: list[Any] = [payload, raw]
+    raw_page = raw.get("page") if isinstance(raw.get("page"), dict) else {}
+    raw_payload = raw_page.get("payload") if isinstance(raw_page.get("payload"), dict) else {}
+    sources.extend([raw_page, raw_payload])
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        factor = source.get("factor_id") or source.get("factorId")
+        if not factor and source.get("page") is None:
+            factor = source.get("id")
+        if factor and str(source.get("type") or "").lower() in {"mfa", "mfa_challenge", "totp", ""}:
+            return str(factor).strip()
+    for url in (
+        state.get("continue_url"),
+        state.get("current_url"),
+        getattr(page, "url", "") if page is not None else "",
+    ):
+        match = re.search(r"/mfa[-_]challenge/([^/?#]+)", str(url or ""), flags=re.I)
+        if match:
+            return match.group(1)
+    return ""
+
+
+def _submit_totp_mfa_in_browser(page, factor_id: str, totp_secret: str, log) -> dict:
+    referer = str(getattr(page, "url", "") or f"{OPENAI_AUTH}/mfa-challenge/{factor_id}")
+    headers = {
+        "accept": "application/json",
+        "content-type": "application/json",
+        "origin": OPENAI_AUTH,
+        "referer": referer,
+        "sec-fetch-site": "same-origin",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-dest": "empty",
+    }
+    issue = _browser_fetch(
+        page,
+        f"{OPENAI_AUTH}/api/accounts/mfa/issue_challenge",
+        method="POST",
+        headers=headers,
+        body=json.dumps(
+            {"id": factor_id, "type": "totp", "force_fresh_challenge": False},
+            separators=(",", ":"),
+        ),
+        redirect="follow",
+        timeout_ms=30000,
+    )
+    if not issue.get("ok") or int(issue.get("status") or 0) >= 400:
+        raise RuntimeError(
+            f"2FA challenge 发起失败 HTTP {issue.get('status')}: {str(issue.get('text') or '')[:200]}"
+        )
+    code = totp_code(totp_secret)
+    verify = _browser_fetch(
+        page,
+        f"{OPENAI_AUTH}/api/accounts/mfa/verify",
+        method="POST",
+        headers=headers,
+        body=json.dumps(
+            {"id": factor_id, "type": "totp", "code": code},
+            separators=(",", ":"),
+        ),
+        redirect="follow",
+        timeout_ms=30000,
+    )
+    if not verify.get("ok") or int(verify.get("status") or 0) >= 400:
+        raise RuntimeError(
+            f"2FA 验证码校验失败 HTTP {verify.get('status')}: {str(verify.get('text') or '')[:200]}"
+        )
+    log("2FA/TOTP 验证通过")
+    data = verify.get("data")
+    return data if isinstance(data, dict) else {}
+
+
 def _browser_registration_flow(
     page,
     email: str,
@@ -3619,6 +3700,7 @@ def _browser_registration_flow(
     password_provided: bool = True,
     existing_account_callback: Optional[Callable[..., None]] = None,
     existing_account_only: bool = False,
+    totp_secret: str = "",
 ) -> dict:
     flow_label = "重新登录" if existing_account_only else "注册"
     device_id = str(uuid.uuid4())
@@ -3660,7 +3742,7 @@ def _browser_registration_flow(
     login_auth_mode = ""
     seen_states: dict[str, int] = {}
 
-    for step in range(12):
+    for step in range(18):
         signature = "|".join(
             [
                 str(state.get("page_type") or ""),
@@ -3692,6 +3774,35 @@ def _browser_registration_flow(
                 existing_account_callback(reason)
             log(f"检测到 Google OAuth 跳转，停止注册并停用邮箱: {reason}")
             raise ExistingAccountAuthenticationError(reason)
+
+        if str(state.get("page_type") or "") in {"mfa_challenge", "mfa", "mfa_verification"}:
+            if not str(totp_secret or "").strip():
+                raise ExistingAccountAuthenticationError(
+                    "账号已开启 2FA/MFA，但本地没有保存 TOTP 密钥，无法自动完成登录"
+                )
+            factor_id = _extract_mfa_factor_id(state, page)
+            if not factor_id:
+                raise RuntimeError("检测到 2FA 验证页，但无法从页面地址提取 factor_id")
+            log(f"检测到 2FA 验证页，提交 TOTP 验证码（factor_id={factor_id[:8]}...）")
+            verified_data = _submit_totp_mfa_in_browser(page, factor_id, totp_secret, log)
+            next_url = str(
+                verified_data.get("continue_url")
+                or verified_data.get("external_url")
+                or verified_data.get("redirect_url")
+                or ((verified_data.get("page") or {}).get("continue_url")
+                    if isinstance(verified_data.get("page"), dict) else "")
+                or ""
+            ).strip()
+            if next_url:
+                target_url = _normalize_url(next_url, OPENAI_AUTH)
+                _goto_with_retry(page, target_url, wait_until="domcontentloaded", timeout=30000, log=log)
+            else:
+                _goto_with_retry(page, str(page.url or ""), wait_until="domcontentloaded", timeout=30000, log=log)
+            state = _derive_registration_state_from_page(page)
+            if str(state.get("page_type") or "") in {"mfa_challenge", "mfa", "mfa_verification"}:
+                raise RuntimeError("2FA 验证已提交但仍停留在 MFA 页面")
+            login_auth_mode = "password_totp" if login_auth_mode in {"", "password"} else login_auth_mode
+            continue
 
         if _is_password_registration(state):
             if existing_account_only:
@@ -3843,6 +3954,9 @@ class ChatGPTBrowserRegister:
         prefer_password_registration: bool = False,
         existing_account_callback: Optional[Callable[..., None]] = None,
         existing_account_only: bool = False,
+        enable_2fa: bool = False,
+        totp_secret: str = "",
+        totp_pending: Optional[dict] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
         worker_idle_timeout: float = 120,
         worker_hard_timeout: float = 0,
@@ -3860,6 +3974,9 @@ class ChatGPTBrowserRegister:
         self.prefer_password_registration = bool(prefer_password_registration)
         self.existing_account_callback = existing_account_callback
         self.existing_account_only = bool(existing_account_only)
+        self.enable_2fa = bool(enable_2fa)
+        self.totp_secret = normalize_secret(totp_secret)
+        self.totp_pending = dict(totp_pending) if isinstance(totp_pending, dict) else None
         self.cancel_check = cancel_check if callable(cancel_check) else (lambda: False)
         self.worker_idle_timeout = max(float(worker_idle_timeout or 120), 1.0)
         configured_hard_timeout = float(worker_hard_timeout or 0)
@@ -3914,6 +4031,9 @@ class ChatGPTBrowserRegister:
                 "keep_browser_open": False,
                 "prefer_password_registration": self.prefer_password_registration,
                 "existing_account_only": self.existing_account_only,
+                "enable_2fa": self.enable_2fa,
+                "totp_secret": self.totp_secret,
+                "totp_pending": self.totp_pending,
                 "flow_mode": self.flow_mode,
             },
             "backend_config": {
@@ -3963,6 +4083,92 @@ class ChatGPTBrowserRegister:
             camoufox_class=Camoufox,
             log=self.log,
         )
+
+    def _resolve_totp_after_auth(self, page, session_info: dict) -> dict:
+        if self.totp_secret:
+            return {
+                "totp_enabled": True,
+                "mfa_enabled": True,
+                "totp_setup_status": "already_enabled",
+                "totp_setup_error": "",
+            }
+        if not self.enable_2fa:
+            return {}
+        access_token = str(session_info.get("access_token") or "").strip()
+        if not access_token:
+            return {
+                "totp_enabled": False,
+                "mfa_enabled": False,
+                "totp_setup_status": "failed",
+                "totp_setup_error": "缺少 access_token，无法开启 2FA",
+            }
+        try:
+            current_url = str(getattr(page, "url", "") or "")
+            host = str(urlparse(current_url).hostname or "").lower()
+            if host != "chatgpt.com" and not host.endswith(".chatgpt.com"):
+                _goto_with_retry(
+                    page,
+                    f"{CHATGPT_APP}/",
+                    wait_until="domcontentloaded",
+                    timeout=30000,
+                    log=self.log,
+                )
+            cookies = _get_cookies(page)
+            device_id = str(cookies.get("oai-did") or "").strip()
+            self.log("正在开启账号 TOTP 2FA...")
+
+            def request(method: str, url: str, headers: dict, payload: dict | None):
+                result = _browser_fetch(
+                    page,
+                    url,
+                    method=method,
+                    headers=headers,
+                    body=None if payload is None else json.dumps(payload, separators=(",", ":")),
+                    redirect="follow",
+                    timeout_ms=30000,
+                )
+                return (
+                    int(result.get("status") or 0),
+                    result.get("data"),
+                    str(result.get("text") or ""),
+                )
+
+            outcome = setup_totp(
+                request,
+                access_token=access_token,
+                device_id=device_id,
+                log=self.log,
+                pending=self.totp_pending,
+            )
+            self.totp_pending = None
+            self.log("账号 TOTP 2FA 已开启并保存密钥")
+            return {
+                "totp_secret": outcome.get("totp_secret", ""),
+                "totp_enabled": True,
+                "mfa_enabled": True,
+                "totp_setup_status": "succeeded",
+                "totp_setup_error": "",
+            }
+        except TotpSetupError as exc:
+            pending = exc.pending or {}
+            self.log(f"开启账号 2FA 失败: {str(exc)[:200]}")
+            return {
+                "totp_enabled": False,
+                "mfa_enabled": False,
+                "totp_setup_status": "failed",
+                "totp_setup_error": str(exc)[:500],
+                "totp_pending_enrollment": (
+                    json.dumps(pending, separators=(",", ":")) if pending else ""
+                ),
+            }
+        except Exception as exc:  # noqa: BLE001 - registration must still return account data
+            self.log(f"开启账号 2FA 失败: {str(exc)[:200]}")
+            return {
+                "totp_enabled": False,
+                "mfa_enabled": False,
+                "totp_setup_status": "failed",
+                "totp_setup_error": str(exc)[:500],
+            }
 
     def run(self, email: str, password: str, *, password_provided: bool = True) -> dict:
         if self.backend_config.is_bitbrowser:
@@ -4015,12 +4221,14 @@ class ChatGPTBrowserRegister:
                     password_provided=password_provided,
                     existing_account_callback=self.existing_account_callback,
                     existing_account_only=self.existing_account_only,
+                    totp_secret=self.totp_secret,
                 )
             self.log(f"{flow_label}流程完成: page={final_state.get('page_type') or '-'}")
 
             # 获取 session token 和 cookies
             cookies_dict = _get_cookies(page)
             session_info = _fetch_chatgpt_session_from_page(page, cookies_dict, self.log)
+            totp_fields = self._resolve_totp_after_auth(page, session_info)
             result_password = password
             if (
                 final_state.get("existing_account")
@@ -4046,6 +4254,8 @@ class ChatGPTBrowserRegister:
                 "registration_state": final_state,
                 "registration_auth_mode": final_state.get("registration_auth_mode") or "email_otp",
             }
+            if totp_fields:
+                result.update(totp_fields)
             if self.post_codex_oauth:
                 self.log("注册后动作: 复用当前浏览器窗口执行 Codex OAuth")
                 from platforms.chatgpt.codex_oauth import perform_codex_oauth_login_on_page

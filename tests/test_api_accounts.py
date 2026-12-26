@@ -1254,3 +1254,165 @@ def test_export_codex_endpoint_batches_as_zip(client):
         ]
 
 
+def test_totp_credential_is_persisted_and_exposed_safely(client):
+    from infrastructure.platform_runtime import _safe_action_result_data
+
+    save_account(
+        Account(
+            platform="chatgpt",
+            email="totp-persist@test.com",
+            password="TestPass123!",
+            extra={
+                "access_token": "access-1",
+                "totp_secret": "JBSWY3DPEHPK3PXP",
+                "totp_setup_status": "succeeded",
+                "mfa_enabled": True,
+            },
+        )
+    )
+    _, records = AccountsRepository().list(
+        AccountQuery(platform="chatgpt", email="totp-persist@test.com")
+    )
+    account_id = records[0].id
+
+    detail = client.get(f"/api/accounts/{account_id}").json()
+    security = detail["account_view"]["security"]
+    assert security["totp_enabled"] is True
+    assert security["mfa_enabled"] is True
+    assert security["totp_setup_status"] == "succeeded"
+    assert security["totp_pending"] is False
+
+    credentials = client.get(f"/api/accounts/{account_id}/credentials").json()["items"]
+    keys = {item["key"]: item["value"] for item in credentials}
+    assert keys["totp_secret"] == "JBSWY3DPEHPK3PXP"
+
+    with Session(engine) as session:
+        model = session.get(AccountModel, account_id)
+        patch_account_graph(
+            session,
+            model,
+            credential_updates={"totp_pending_enrollment": '{"secret":"pending-secret"}'},
+        )
+        session.commit()
+    pending_detail = client.get(f"/api/accounts/{account_id}").json()
+    assert pending_detail["account_view"]["security"]["totp_pending"] is True
+
+    filtered = _safe_action_result_data(
+        "enable_2fa",
+        {
+            "totp_secret": "JBSWY3DPEHPK3PXP",
+            "totp_pending_enrollment": '{"secret":"pending-secret"}',
+            "totp_enabled": True,
+            "mfa_enabled": True,
+        },
+    )
+    assert filtered == {"totp_enabled": True, "mfa_enabled": True}
+
+    from application.tasks import create_relogin_batch_task
+    from core.db import TaskModel
+
+    task = create_relogin_batch_task(
+        platform="chatgpt",
+        account_ids=[account_id],
+        action_id="enable_2fa",
+        params={"enable_2fa": True},
+    )
+    with Session(engine) as session:
+        stored = session.get(TaskModel, task["task_id"])
+        assert json.loads(stored.payload_json)["action_id"] == "enable_2fa"
+
+
+def test_post_registration_enable_2fa_uses_password_verified_action(client):
+    from application import tasks as task_module
+    from core.account_graph import load_account_graphs, load_account_views
+    from core.base_platform import Account, AccountStatus
+
+    account = Account(
+        platform="chatgpt",
+        email="post-2fa@test.com",
+        password="Secret123!",
+        status=AccountStatus.REGISTERED,
+        extra={"access_token": "old-token", "account_source": "registration"},
+    )
+    saved = save_account(account)
+    account_id = int(saved.id)
+    account.id = account_id
+
+    captured = {}
+
+    class FakePlatform:
+        def execute_action(self, action_id, target, params):
+            captured.update({"action_id": action_id, "params": params, "account": target})
+            return {
+                "ok": True,
+                "data": {
+                    "totp_secret": "JBSWY3DPEHPK3PXP",
+                    "totp_enabled": True,
+                    "mfa_enabled": True,
+                    "access_token": "fresh-token",
+                    "registration_auth_mode": "password_email_otp",
+                    "profile": {"email": target.email},
+                },
+            }
+
+    class Logger:
+        def __init__(self):
+            self.messages = []
+
+        def is_cancel_requested(self):
+            return False
+
+        def log(self, message, **kwargs):
+            self.messages.append(str(message))
+
+    logger = Logger()
+    task_module._post_registration_enable_2fa(
+        FakePlatform(),
+        account,
+        saved_account_id=account_id,
+        logger=logger,
+    )
+    assert captured["action_id"] == "enable_2fa"
+    assert captured["params"]["login_mode"] == "protocol"
+    assert any("2FA 已开启" in message for message in logger.messages)
+
+    with Session(engine) as session:
+        view = load_account_views(session, [account_id])[account_id]
+        assert view["security"]["totp_enabled"] is True
+        assert view["security"]["mfa_enabled"] is True
+        assert view["security"]["last_login_auth_mode"] == "password_email_otp"
+        graph = load_account_graphs(session, [account_id])[account_id]
+        credentials = {item["key"]: item["value"] for item in graph["credentials"]}
+        assert credentials["totp_secret"] == "JBSWY3DPEHPK3PXP"
+        assert credentials["access_token"] == "fresh-token"
+
+
+
+
+def test_enable_2fa_batch_endpoint_creates_action_task(client, monkeypatch):
+    from api import accounts as accounts_api
+
+    account_id = _create_account(email="enable-2fa-batch@test.com")
+    captured: dict = {}
+
+    def fake_create_task(**kwargs):
+        captured.update(kwargs)
+        return {"task_id": "task-enable-2fa"}
+
+    monkeypatch.setattr(accounts_api, "create_relogin_batch_task", fake_create_task)
+    monkeypatch.setattr(accounts_api.task_runtime, "wake_up", lambda: None)
+    response = client.post(
+        "/api/accounts/enable-2fa/batch",
+        json={
+            "platform": "chatgpt",
+            "ids": [account_id],
+            "params": {"browser_mode": "headless", "login_mode": "protocol"},
+            "concurrency": 2,
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["task_id"] == "task-enable-2fa"
+    assert captured["action_id"] == "enable_2fa"
+    assert captured["params"]["enable_2fa"] is True
+    assert captured["params"]["login_mode"] == "protocol"
+    assert captured["account_ids"] == [account_id]

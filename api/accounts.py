@@ -95,6 +95,11 @@ class ReloginBatchRequest(BatchExportRequest):
     concurrency: int = 1
 
 
+class Enable2FABatchRequest(BatchExportRequest):
+    params: dict[str, Any] = Field(default_factory=dict)
+    concurrency: int = 1
+
+
 class AccountPushRequest(BatchExportRequest):
     target_key: str = ""
     payload_format: Literal["codex", "sub2api"] | None = None
@@ -306,6 +311,26 @@ def relogin_batch(body: ReloginBatchRequest):
             account_ids=[int(item.id or 0) for item in records],
             params=body.params,
             concurrency=body.concurrency,
+        )
+        task_runtime.wake_up()
+        return task
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/enable-2fa/batch")
+def enable_2fa_batch(body: Enable2FABatchRequest):
+    try:
+        records = AccountsRepository().select_for_export(
+            _selection(body)
+        )
+        params = {**dict(body.params or {}), "enable_2fa": True}
+        task = create_relogin_batch_task(
+            platform=body.platform or "chatgpt",
+            account_ids=[int(item.id or 0) for item in records],
+            params=params,
+            concurrency=body.concurrency,
+            action_id="enable_2fa",
         )
         task_runtime.wake_up()
         return task

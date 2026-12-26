@@ -325,6 +325,8 @@ def build_account_view_display(
         add_badge(plan.title(), "good" if plan_state in {"subscribed", "trial"} else "muted")
     if security.get("phone_bound"):
         add_badge("已绑手机", "good")
+    if security.get("totp_enabled") or security.get("mfa_enabled"):
+        add_badge("2FA 已开启", "good")
     if codex.get("authorized"):
         add_badge("Codex 已授权", "good")
     if isinstance(verification.get("mailbox"), dict):
