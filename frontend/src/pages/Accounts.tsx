@@ -716,13 +716,13 @@ function RegisterModal({
 
   const dialog = (
     <div className="dialog-backdrop" onClick={!taskId ? onClose : undefined}>
-      <div className="dialog-panel dialog-panel-md flex flex-col"
+      <div className="task-dialog dialog-panel dialog-panel-md flex min-h-0 flex-col"
            onClick={e => e.stopPropagation()} style={{maxHeight: '88vh'}}>
         <div className="flex items-center justify-between px-6 py-4 border-b border-[var(--border)]">
           <h2 className="text-base font-semibold text-[var(--text-primary)]">{t('accounts.autoRegister')} {platformMeta?.display_name || 'ChatGPT'}</h2>
           <button onClick={onClose} className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"><X className="h-4 w-4" /></button>
         </div>
-        <div className="px-6 py-4 flex-1 overflow-y-auto flex flex-col gap-5">
+        <div className="task-dialog-body min-h-0 flex-1 overflow-y-auto px-6 py-4 flex flex-col gap-5">
           {!taskId ? (
             configLoading ? (
               <div className="text-sm text-[var(--text-muted)]">{t('accounts.loadingRegistrationConfig')}</div>

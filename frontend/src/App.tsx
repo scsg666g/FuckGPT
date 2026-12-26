@@ -34,6 +34,8 @@ import {
   X,
   MessagesSquare,
   Bot,
+  SlidersHorizontal,
+  RotateCcw,
 } from "lucide-react";
 
 const Accounts = lazy(() => import("@/pages/Accounts"));
@@ -60,6 +62,11 @@ const SETTINGS_NAV_ITEMS: { labelKey: TranslationKey; hash: string }[] = [
   { labelKey: "nav.settings.proxy", hash: "proxy" },
   { labelKey: "nav.settings.push", hash: "push" },
 ];
+
+const AUTO_REGISTER_NAV_ITEMS = [
+  { tab: "config", label: "注册配置" },
+  { tab: "recovery", label: "待复核恢复" },
+] as const;
 
 const NAV_ITEMS: NavItem[] = [
   { path: "/", labelKey: "nav.dashboard", icon: LayoutDashboard, exact: true },
@@ -101,6 +108,56 @@ function SettingsLinks() {
         </Link>
       ))}
     </nav>
+  );
+}
+
+function AutoRegisterLinks() {
+  const { search } = useLocation();
+  const currentTab = new URLSearchParams(search).get("tab") === "recovery" ? "recovery" : "config";
+  return (
+    <nav className="settings-links" aria-label="自动注册子菜单">
+      {AUTO_REGISTER_NAV_ITEMS.map(item => (
+        <Link key={item.tab} to={`/auto-register?tab=${item.tab}`}
+          aria-current={currentTab === item.tab ? "page" : undefined}>
+          {item.label}
+        </Link>
+      ))}
+    </nav>
+  );
+}
+
+function AutoRegisterContextSidebar() {
+  const { search } = useLocation();
+  const currentTab = new URLSearchParams(search).get("tab") === "recovery" ? "recovery" : "config";
+  return (
+    <aside className="auto-register-context-sidebar" aria-label="自动注册工作区">
+      <div className="auto-context-heading">
+        <span className="auto-context-orb"><Bot size={18} /></span>
+        <div>
+          <strong>自动注册中枢</strong>
+          <span>REGISTRATION CORE</span>
+        </div>
+      </div>
+      <div className="auto-context-rule" />
+      <div className="auto-context-label">工作区导航</div>
+      <nav className="auto-context-nav">
+        {AUTO_REGISTER_NAV_ITEMS.map(item => {
+          const active = currentTab === item.tab;
+          const Icon = item.tab === "config" ? SlidersHorizontal : RotateCcw;
+          return (
+            <Link key={item.tab} to={`/auto-register?tab=${item.tab}`} className={cn("auto-context-link", active && "is-active")} aria-current={active ? "page" : undefined}>
+              <span className="auto-context-link-icon"><Icon size={16} /></span>
+              <span>{item.label}</span>
+              <ChevronRight className="auto-context-chevron" size={14} />
+            </Link>
+          );
+        })}
+      </nav>
+      <div className="auto-context-footer">
+        <span className="auto-context-status-dot" />
+        <span>工作区已连接</span>
+      </div>
+    </aside>
   );
 }
 
@@ -187,6 +244,7 @@ function Shell({
   const group = NAV_GROUPS.find(({ paths }) => paths.some(path => path === location.pathname));
   const page = NAV_ITEMS.find(item => item.path === location.pathname);
   const isSettings = location.pathname === "/settings";
+  const isAutoRegister = location.pathname === "/auto-register";
   const settingsSearch = isSettings ? location.search : "";
   const pageTitle = page?.labelKey ? t(page.labelKey) : page?.label;
 
@@ -199,7 +257,7 @@ function Shell({
   }, [location.pathname, settingsSearch]);
 
   return (
-    <div className="flex h-dvh overflow-hidden">
+    <div className="app-shell flex h-dvh overflow-hidden">
       <div className="hidden md:block"><Sidebar compact={collapsed} /></div>
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="topbar">
@@ -225,9 +283,12 @@ function Shell({
             </button>
           </div>
         </header>
-        <main ref={main} className="min-h-0 flex-1 overflow-auto">
+        <div className="flex min-h-0 min-w-0 flex-1">
+          {isAutoRegister && <AutoRegisterContextSidebar />}
+          <main ref={main} className="min-h-0 min-w-0 flex-1 overflow-auto">
           <div className={cn("workspace", isSettings || location.pathname === "/" ? "max-w-6xl" : "max-w-[1680px]")}>
             {isSettings && <div className={collapsed ? "" : "md:hidden"}><SettingsLinks /></div>}
+            {isAutoRegister && <div className="auto-register-mobile-nav md:hidden"><AutoRegisterLinks /></div>}
             <UpdateBanner />
             <Suspense fallback={<p role="status" className="text-sm text-[var(--text-muted)]">{t("common.loading")}</p>}>
               <Routes>
@@ -245,7 +306,8 @@ function Shell({
               </Routes>
             </Suspense>
           </div>
-        </main>
+          </main>
+        </div>
       </div>
     </div>
   );
@@ -289,7 +351,7 @@ function LoginScreen({ onLogin }: { onLogin: (token: string) => void }) {
     <div className="flex h-screen items-center justify-center bg-[var(--bg-base)]">
       <form
         onSubmit={submit}
-        className="w-80 space-y-4 rounded-xl border border-[var(--border)] bg-[var(--bg-card)] p-6"
+        className="login-panel w-80 space-y-4 rounded-xl border border-[var(--border)] bg-[var(--bg-card)] p-6"
       >
         <Brand />
         <p className="text-sm text-[var(--text-muted)]">{t("login.prompt")}</p>

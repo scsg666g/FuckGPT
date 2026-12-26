@@ -9,7 +9,12 @@ from core.account_display import build_account_display_summary
 from core.account_graph import backfill_plan_metadata
 from core.account_traffic import load_traffic_summaries
 from core.datetime_utils import ensure_utc_datetime, serialize_datetime
-from core.db import AccountModel, AccountPushDeliveryModel, engine
+from core.db import (
+    AccountModel,
+    AccountPushDeliveryModel,
+    AccountSecurityProfileModel,
+    engine,
+)
 from core.account_graph import (
     build_account_view,
     compute_account_stats,
@@ -300,14 +305,29 @@ class AccountsRepository:
             records = self._select_filtered_in_session(session, platform, filters, for_filtering=True)
             return [record.id for record in records]
 
-    def list_unpushed_ids(self, platform: str, *, limit: int | None = None) -> list[int]:
+    def list_unpushed_ids(
+        self,
+        platform: str,
+        *,
+        limit: int | None = None,
+        exclude_registration_task_ids: set[str] | None = None,
+    ) -> list[int]:
         has_delivery = select(AccountPushDeliveryModel.id).where(
             AccountPushDeliveryModel.account_id == AccountModel.id
         ).exists()
+        statement = select(AccountModel.id).where(AccountModel.platform == platform, ~has_delivery)
+        active_task_ids = [str(item) for item in (exclude_registration_task_ids or set()) if str(item)]
+        if active_task_ids:
+            held_account_ids = select(AccountSecurityProfileModel.account_id).where(
+                func.json_extract(
+                    AccountSecurityProfileModel.raw_json,
+                    "$.registration_task_id",
+                ).in_(active_task_ids)
+            )
+            statement = statement.where(~AccountModel.id.in_(held_account_ids))
         with Session(engine) as session:
             return list(session.exec(
-                select(AccountModel.id).where(AccountModel.platform == platform, ~has_delivery)
-                .order_by(AccountModel.id).limit(limit)
+                statement.order_by(AccountModel.id).limit(limit)
             ).all())
 
     def filter_stats(self, platform: str) -> dict:

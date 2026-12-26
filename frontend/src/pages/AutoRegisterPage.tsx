@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import {
   Activity,
   Bot,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   ListChecks,
   Mail,
@@ -11,6 +14,7 @@ import {
   RotateCcw,
   Save,
   Square,
+  Trash2,
   TriangleAlert,
 } from "lucide-react";
 import { apiFetch } from "@/lib/utils";
@@ -84,6 +88,7 @@ type ActiveRecoveryItem = {
 
 type AutoRecoveryStatus = {
   enabled?: boolean;
+  concurrency?: number;
   pending?: PendingRecoveryItem[];
   active?: ActiveRecoveryItem[];
   pending_count?: number;
@@ -230,6 +235,7 @@ type AutoRegisterForm = {
   auto_register_recovery_proxy_value: string;
   auto_register_recovery_otp_timeout_seconds: number;
   auto_register_recovery_enable_2fa: boolean;
+  auto_register_recovery_concurrency: number;
   auto_register_recovery_max_attempts: number;
   auto_register_recovery_cooldown_seconds: number;
 };
@@ -253,6 +259,7 @@ const DEFAULT_FORM: AutoRegisterForm = {
   auto_register_recovery_proxy_value: "",
   auto_register_recovery_otp_timeout_seconds: 180,
   auto_register_recovery_enable_2fa: true,
+  auto_register_recovery_concurrency: 2,
   auto_register_recovery_max_attempts: 2,
   auto_register_recovery_cooldown_seconds: 600,
 };
@@ -278,6 +285,7 @@ function normalizeForm(config: unknown): AutoRegisterForm {
     auto_register_recovery_proxy_value: asText(data.auto_register_recovery_proxy_value),
     auto_register_recovery_otp_timeout_seconds: asNumber(data.auto_register_recovery_otp_timeout_seconds, 180),
     auto_register_recovery_enable_2fa: asBoolean(data.auto_register_recovery_enable_2fa),
+    auto_register_recovery_concurrency: asNumber(data.auto_register_recovery_concurrency, 2),
     auto_register_recovery_max_attempts: asNumber(data.auto_register_recovery_max_attempts, 2),
     auto_register_recovery_cooldown_seconds: asNumber(data.auto_register_recovery_cooldown_seconds, 600),
   };
@@ -317,8 +325,14 @@ function formatTime(value: string) {
   }
 }
 
+const PENDING_RECOVERY_PAGE_SIZE = 10;
+
 export default function AutoRegisterPage() {
+  const [searchParams] = useSearchParams();
+  const activeTab = searchParams.get("tab") === "recovery" ? "recovery" : "config";
   const [status, setStatus] = useState<AutoRegisterStatus | null>(null);
+  const [selectedRecoveryIds, setSelectedRecoveryIds] = useState<number[]>([]);
+  const [recoveryPage, setRecoveryPage] = useState(1);
   const [form, setForm] = useState<AutoRegisterForm>(DEFAULT_FORM);
   const [formDirty, setFormDirty] = useState(false);
   const formDirtyRef = useRef(false);
@@ -370,6 +384,26 @@ export default function AutoRegisterPage() {
     if (box) box.scrollTop = box.scrollHeight;
   }, [status?.logs?.length]);
 
+  useEffect(() => {
+    const pendingRows = status?.recovery?.pending || [];
+    const activeIds = new Set((status?.recovery?.active || []).map((item) => item.resource_id));
+    const allowedIds = new Set(
+      pendingRows
+        .filter((item) => !activeIds.has(item.resource_id))
+        .map((item) => item.resource_id),
+    );
+    setSelectedRecoveryIds((prev) => {
+      const next = prev.filter((id) => allowedIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [status?.recovery?.pending, status?.recovery?.active]);
+
+  useEffect(() => {
+    const total = (status?.recovery?.pending || []).length;
+    const maxPage = Math.max(1, Math.ceil(total / PENDING_RECOVERY_PAGE_SIZE));
+    setRecoveryPage((prev) => Math.min(prev, maxPage));
+  }, [status?.recovery?.pending?.length]);
+
   const update = <K extends keyof AutoRegisterForm>(key: K, value: AutoRegisterForm[K]) => {
     setForm((prev) => ({ ...prev, [key]: value }));
     formDirtyRef.current = true;
@@ -378,14 +412,13 @@ export default function AutoRegisterPage() {
     setError("");
   };
 
-  const saveConfig = async (startAfter = false) => {
+  const saveConfig = async () => {
     setBusy(true);
     setError("");
     setMessage("");
     try {
       const payload = { ...form };
-      if (startAfter) payload.auto_register_enabled = true;
-      if (!startAfter && form.auto_register_enabled
+      if (form.auto_register_enabled
         && (form.auto_register_proxy_mode === "manual" && !form.auto_register_proxy_value.trim())) {
         throw new Error("手动代理模式需要填写代理地址");
       }
@@ -398,7 +431,7 @@ export default function AutoRegisterPage() {
       setForm(normalizeForm(response.config || payload));
       formDirtyRef.current = false;
       setFormDirty(false);
-      setMessage(startAfter ? "配置已保存并启动自动注册" : "配置已保存");
+      setMessage("配置已保存（未启动服务，启动请点击“启动自动注册”）");
     } catch (exc) {
       setError(exc instanceof Error ? exc.message : "保存配置失败");
     } finally {
@@ -411,13 +444,19 @@ export default function AutoRegisterPage() {
     setError("");
     setMessage("");
     try {
-      const res = await apiFetch("/auto-register/config", {
+      if (form.auto_register_proxy_mode === "manual" && !form.auto_register_proxy_value.trim()) {
+        throw new Error("手动代理模式需要填写代理地址");
+      }
+      const startPayload = { ...form, auto_register_enabled: true };
+      const saveRes = await apiFetch("/auto-register/config", {
         method: "PUT",
-        body: JSON.stringify({ ...form, auto_register_enabled: true }),
+        body: JSON.stringify(startPayload),
       });
-      const response = asRecord(res);
-      applyStatus(response.status, false);
-      setForm(normalizeForm(response.config || { ...form, auto_register_enabled: true }));
+      const saveResponse = asRecord(saveRes);
+      const startRes = await apiFetch("/auto-register/start", { method: "POST" });
+      const startResponse = asRecord(startRes);
+      applyStatus(startResponse.status || saveResponse.status, false);
+      setForm(normalizeForm(startResponse.config || saveResponse.config || startPayload));
       formDirtyRef.current = false;
       setFormDirty(false);
       setMessage("自动注册已启动");
@@ -442,6 +481,99 @@ export default function AutoRegisterPage() {
       setMessage("自动注册已停止");
     } catch (exc) {
       setError(exc instanceof Error ? exc.message : "停止失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleRecoverySelection = (resourceId: number) => {
+    setSelectedRecoveryIds((prev) =>
+      prev.includes(resourceId)
+        ? prev.filter((id) => id !== resourceId)
+        : [...prev, resourceId],
+    );
+  };
+
+  const toggleRecoveryPageSelection = () => {
+    const pendingRows = status?.recovery?.pending || [];
+    const activeIds = new Set((status?.recovery?.active || []).map((item) => item.resource_id));
+    const pageCount = Math.max(1, Math.ceil(pendingRows.length / PENDING_RECOVERY_PAGE_SIZE));
+    const page = Math.min(Math.max(recoveryPage, 1), pageCount);
+    const pageIds = pendingRows
+      .slice((page - 1) * PENDING_RECOVERY_PAGE_SIZE, page * PENDING_RECOVERY_PAGE_SIZE)
+      .filter((item) => !activeIds.has(item.resource_id))
+      .map((item) => item.resource_id);
+    if (pageIds.length === 0) return;
+    setSelectedRecoveryIds((prev) => {
+      const allSelected = pageIds.every((id) => prev.includes(id));
+      if (allSelected) return prev.filter((id) => !pageIds.includes(id));
+      return Array.from(new Set([...prev, ...pageIds]));
+    });
+  };
+
+  const triggerBatchRecovery = async () => {
+    const pendingRows = status?.recovery?.pending || [];
+    const activeIds = new Set((status?.recovery?.active || []).map((item) => item.resource_id));
+    const ids = selectedRecoveryIds.filter(
+      (id) => pendingRows.some((item) => item.resource_id === id) && !activeIds.has(id),
+    );
+    if (ids.length === 0) {
+      setError("没有可恢复的已选邮箱");
+      return;
+    }
+    if (!window.confirm(`对选中的 ${ids.length} 个待复核邮箱执行登录恢复？\n\n批量恢复将按配置的恢复并发数执行，可与正常邮箱注册同时运行。`)) return;
+    setBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      const res = await apiFetch("/auto-register/recover-batch", {
+        method: "POST",
+        body: JSON.stringify({ resource_ids: ids }),
+      });
+      const response = asRecord(res);
+      applyStatus(response.status, false);
+      if (response.ok) {
+        setSelectedRecoveryIds([]);
+        setMessage(String(response.message || `已提交 ${ids.length} 个登录恢复任务`));
+      } else {
+        setError(String(response.message || "启动批量恢复失败"));
+      }
+    } catch (exc) {
+      setError(exc instanceof Error ? exc.message : "启动批量恢复失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const deleteRecoveryRecords = async (resourceIds: number[]) => {
+    const pendingRows = status?.recovery?.pending || [];
+    const activeIds = new Set((status?.recovery?.active || []).map((item) => item.resource_id));
+    const targetIds = Array.from(new Set(resourceIds)).filter(
+      (id) => pendingRows.some((item) => item.resource_id === id) && !activeIds.has(id),
+    );
+    if (targetIds.length === 0) {
+      setError("没有可删除的待复核记录");
+      return;
+    }
+    if (!window.confirm(`删除选中的 ${targetIds.length} 条待复核记录？\n\n仅从待复核列表删除并归档邮箱资源，不会删除已保存的账号或邮箱账号。`)) return;
+    setBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      const res = await apiFetch("/auto-register/recovery/delete", {
+        method: "POST",
+        body: JSON.stringify({ resource_ids: targetIds }),
+      });
+      const response = asRecord(res);
+      applyStatus(response.status, false);
+      setSelectedRecoveryIds((prev) => prev.filter((id) => !targetIds.includes(id)));
+      if (response.ok) {
+        setMessage(String(response.message || `已删除 ${targetIds.length} 条待复核记录`));
+      } else {
+        setError(String(response.message || "删除待复核记录失败"));
+      }
+    } catch (exc) {
+      setError(exc instanceof Error ? exc.message : "删除待复核记录失败");
     } finally {
       setBusy(false);
     }
@@ -516,6 +648,18 @@ export default function AutoRegisterPage() {
   const recovery = status?.recovery || {};
   const pendingRecovery = recovery.pending || [];
   const activeRecovery = recovery.active || [];
+  const recoveryPageCount = Math.max(1, Math.ceil(pendingRecovery.length / PENDING_RECOVERY_PAGE_SIZE));
+  const currentRecoveryPage = Math.min(Math.max(recoveryPage, 1), recoveryPageCount);
+  const pagedRecovery = pendingRecovery.slice(
+    (currentRecoveryPage - 1) * PENDING_RECOVERY_PAGE_SIZE,
+    currentRecoveryPage * PENDING_RECOVERY_PAGE_SIZE,
+  );
+  const activeRecoveryIds = new Set(activeRecovery.map((item) => item.resource_id));
+  const pageSelectableIds = pagedRecovery
+    .filter((item) => !activeRecoveryIds.has(item.resource_id))
+    .map((item) => item.resource_id);
+  const allPageRecoverySelected = pageSelectableIds.length > 0 && pageSelectableIds.every((id) => selectedRecoveryIds.includes(id));
+  const selectedRecoveryCount = selectedRecoveryIds.length;
   const serviceStatus = String(status?.status || "stopped");
   const running = Boolean(status?.running || serviceStatus === "running" || serviceStatus === "waiting");
 
@@ -524,7 +668,7 @@ export default function AutoRegisterPage() {
   }
 
   return (
-    <div className="space-y-5">
+    <div className="auto-register-page space-y-5">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <div className="flex items-center gap-2">
@@ -532,7 +676,9 @@ export default function AutoRegisterPage() {
             <div>
               <h1 className="text-lg font-semibold text-[var(--text-primary)]">自动注册</h1>
               <p className="mt-0.5 text-xs text-[var(--text-muted)]">
-                检测 API 邮箱池可用邮箱后自动创建注册任务；支持代理、执行方式、2FA、失败冷却与重试队列配置。
+                {activeTab === "recovery"
+                  ? "管理 pending_review 待复核邮箱：单个/批量登录恢复、删除记录与分页查看。"
+                  : "检测 API 邮箱池可用邮箱后自动创建注册任务；支持代理、执行方式、2FA、失败冷却与重试队列配置。"}
               </p>
             </div>
           </div>
@@ -550,7 +696,7 @@ export default function AutoRegisterPage() {
               <Play className="mr-1.5 h-3.5 w-3.5" />启动自动注册
             </Button>
           )}
-          <Button variant="outline" size="sm" onClick={() => saveConfig(false)} disabled={busy || !formDirty}>
+          <Button variant="outline" size="sm" onClick={() => saveConfig()} disabled={busy || !formDirty}>
             <Save className="mr-1.5 h-3.5 w-3.5" />保存配置
           </Button>
         </div>
@@ -560,6 +706,8 @@ export default function AutoRegisterPage() {
       {error ? <div className="rounded-xl border border-red-500/25 bg-red-500/10 px-4 py-2 text-sm text-red-400">{error}</div> : null}
       {status?.last_error ? <div className="rounded-xl border border-red-500/25 bg-red-500/10 px-4 py-2 text-sm text-red-400">最近错误: {status.last_error}</div> : null}
 
+      {activeTab === "config" ? (
+        <>
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-card)] p-4">
           <div className="flex items-center justify-between text-xs text-[var(--text-muted)]">邮箱池可用<Mail size={15} /></div>
@@ -597,9 +745,13 @@ export default function AutoRegisterPage() {
           邮箱池状态: {mailbox.error}
         </div>
       ) : null}
+        </>
+      ) : null}
 
       <div className="grid gap-5 xl:grid-cols-[minmax(0,1.15fr)_minmax(360px,0.85fr)]">
         <div className="space-y-5">
+          {activeTab === "config" ? (
+            <>
           <section className="rounded-xl border border-[var(--border)] bg-[var(--bg-card)] p-5">
             <h2 className="text-sm font-semibold text-[var(--text-primary)]">开关与注册配置</h2>
             <p className="mt-1 text-xs text-[var(--text-muted)]">保存后立即生效；开启开关后服务会持续检测可用邮箱并自动创建注册任务。</p>
@@ -607,7 +759,7 @@ export default function AutoRegisterPage() {
               <label className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border)] px-3 py-2.5 sm:col-span-2">
                 <span>
                   <span className="block text-sm font-medium text-[var(--text-primary)]">启用自动注册</span>
-                  <span className="mt-0.5 block text-xs text-[var(--text-muted)]">关闭后不创建新任务，已有任务继续完成</span>
+                  <span className="mt-0.5 block text-xs text-[var(--text-muted)]">保存配置只保存参数；服务启停请使用右上角“启动/停止”按钮</span>
                 </span>
                 <input
                   type="checkbox"
@@ -792,15 +944,15 @@ export default function AutoRegisterPage() {
               </label>
             </div>
             <div className="mt-4 flex flex-wrap gap-2">
-              <Button size="sm" onClick={() => saveConfig(false)} disabled={busy || !formDirty}>
+              <Button size="sm" onClick={() => saveConfig()} disabled={busy || !formDirty}>
                 <Save className="mr-1.5 h-3.5 w-3.5" />保存配置
-              </Button>
-              <Button variant="outline" size="sm" onClick={() => saveConfig(true)} disabled={busy}>
-                <Play className="mr-1.5 h-3.5 w-3.5" />保存并启动
               </Button>
             </div>
           </section>
+            </>
+          ) : null}
 
+          {activeTab === "recovery" ? (
           <section className="rounded-xl border border-[var(--border)] bg-[var(--bg-card)] p-5">
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
@@ -818,7 +970,7 @@ export default function AutoRegisterPage() {
                 <span>
                   <span className="block text-sm font-medium text-[var(--text-primary)]">启用自动登录恢复</span>
                   <span className="mt-0.5 block text-xs text-[var(--text-muted)]">
-                    自动注册没有可用新邮箱时，自动挑选待复核邮箱执行登录恢复
+                    后台独立并发恢复待复核邮箱，不占用可用邮箱池，可与正常注册同时运行
                   </span>
                 </span>
                 <input
@@ -901,19 +1053,45 @@ export default function AutoRegisterPage() {
                   className="control-surface mt-1 w-full"
                 />
               </label>
+              <label className="block text-xs text-[var(--text-muted)]">
+                恢复并发数（1~10）
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={form.auto_register_recovery_concurrency}
+                  onChange={(e) => update("auto_register_recovery_concurrency", Math.min(10, Math.max(1, Number(e.target.value || 1))))}
+                  className="control-surface mt-1 w-full"
+                />
+              </label>
+              <div className="flex items-center rounded-xl border border-[var(--border)] px-3 py-2 text-xs leading-5 text-[var(--text-muted)]">
+                恢复任务走独立队列，不占用可用邮箱池，可与正常注册同时运行；并发越高占用代理和内存越多。
+              </div>
             </div>
 
             <div className="mt-4 flex flex-wrap gap-2 text-[11px] text-[var(--text-muted)]">
               <span className="rounded border border-[var(--border)] px-2 py-1">累计恢复成功 {stats.recovered ?? 0}</span>
               <span className="rounded border border-[var(--border)] px-2 py-1">累计恢复失败 {stats.recovery_failed ?? 0}</span>
-              <span className="rounded border border-[var(--border)] px-2 py-1">当前恢复中 {activeRecovery.length}</span>
+              <span className="rounded border border-[var(--border)] px-2 py-1">
+                当前恢复中 {activeRecovery.filter((item) => item.status !== "queued").length}
+              </span>
+              {activeRecovery.some((item) => item.status === "queued") ? (
+                <span className="rounded border border-[var(--border)] px-2 py-1">
+                  排队 {activeRecovery.filter((item) => item.status === "queued").length}
+                </span>
+              ) : null}
+              <span className="rounded border border-[var(--border)] px-2 py-1">
+                恢复并发 {form.auto_register_recovery_concurrency}
+              </span>
             </div>
 
             {activeRecovery.length > 0 ? (
               <div className="mt-3 space-y-2">
                 {activeRecovery.map((item) => (
                   <div key={item.resource_id} className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs">
-                    <span className="truncate text-amber-500">正在恢复: {item.email}</span>
+                    <span className="truncate text-amber-500">
+                      {item.status === "queued" ? "排队等待恢复" : "正在恢复"}: {item.email}
+                    </span>
                     <span className="shrink-0 text-[10px] text-[var(--text-muted)]">resource #{item.resource_id}</span>
                   </div>
                 ))}
@@ -921,53 +1099,150 @@ export default function AutoRegisterPage() {
             ) : null}
 
             <div className="mt-4">
-              <div className="mb-2 flex items-center justify-between">
-                <span className="text-xs font-medium text-[var(--text-primary)]">待复核可恢复邮箱</span>
-                <span className="text-[11px] text-[var(--text-muted)]">建议先单个测试确认流程成功，再开启自动恢复</span>
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-medium text-[var(--text-primary)]">待复核可恢复邮箱</span>
+                  <span className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
+                    共 {pendingRecovery.length} 条
+                  </span>
+                </div>
+                <span className="text-[11px] text-[var(--text-muted)]">多选恢复按配置并发执行，可与正常注册同时运行；删除仅移出待复核列表并归档邮箱资源</span>
               </div>
+              {pendingRecovery.length > 0 ? (
+                <div className="mb-2 flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-card)] px-3 py-2 text-xs">
+                  <label className="flex items-center gap-1.5 text-[var(--text-secondary)]">
+                    <input
+                      type="checkbox"
+                      checked={allPageRecoverySelected}
+                      onChange={toggleRecoveryPageSelection}
+                      disabled={busy || pageSelectableIds.length === 0}
+                      className="h-4 w-4 accent-[var(--accent)]"
+                    />
+                    全选当前页
+                  </label>
+                  <span className="text-[var(--text-muted)]">已选 {selectedRecoveryCount} 条</span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busy || selectedRecoveryCount === 0}
+                    onClick={() => void triggerBatchRecovery()}
+                  >
+                    <Play className="mr-1 h-3.5 w-3.5" />批量恢复{selectedRecoveryCount > 0 ? ` (${selectedRecoveryCount})` : ""}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busy || selectedRecoveryCount === 0}
+                    onClick={() => void deleteRecoveryRecords(selectedRecoveryIds)}
+                    className="text-red-500 hover:text-red-600"
+                  >
+                    <Trash2 className="mr-1 h-3.5 w-3.5" />删除选中{selectedRecoveryCount > 0 ? ` (${selectedRecoveryCount})` : ""}
+                  </Button>
+                  {selectedRecoveryCount > 0 ? (
+                    <button
+                      type="button"
+                      className="text-[11px] text-[var(--text-muted)] underline-offset-2 hover:underline"
+                      onClick={() => setSelectedRecoveryIds([])}
+                    >
+                      清除选择
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
               {pendingRecovery.length === 0 ? (
                 <div className="rounded-lg border border-dashed border-[var(--border)] px-3 py-3 text-xs text-[var(--text-muted)]">
                   当前没有待复核可恢复邮箱
                 </div>
               ) : (
-                <div className="space-y-2">
-                  {pendingRecovery.map((item) => {
-                    const isActive = activeRecovery.some((row) => row.resource_id === item.resource_id);
-                    const nextAt = Number(item.recovery_next_at || 0);
-                    const cooling = nextAt > Date.now() / 1000;
-                    return (
-                      <div key={item.resource_id} className="rounded-lg border border-[var(--border)] px-3 py-2 text-xs">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="truncate font-medium text-[var(--text-primary)]">{item.email}</div>
-                            <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
-                              失败码: {item.failure_code || item.review_category || "-"} · 已尝试 {item.recovery_attempts ?? 0} 次
-                              {item.recovery_exhausted ? " · 已耗尽" : ""}
-                              {cooling ? ` · 冷却至 ${new Date(nextAt * 1000).toLocaleTimeString()}` : ""}
+                <>
+                  <div className="space-y-2">
+                    {pagedRecovery.map((item) => {
+                      const isActive = activeRecoveryIds.has(item.resource_id);
+                      const nextAt = Number(item.recovery_next_at || 0);
+                      const cooling = nextAt > Date.now() / 1000;
+                      return (
+                        <div key={item.resource_id} className="flex items-start gap-2 rounded-lg border border-[var(--border)] px-3 py-2 text-xs">
+                          <input
+                            type="checkbox"
+                            checked={selectedRecoveryIds.includes(item.resource_id)}
+                            disabled={busy || isActive}
+                            onChange={() => toggleRecoverySelection(item.resource_id)}
+                            aria-label={`选择 ${item.email}`}
+                            className="mt-1 h-4 w-4 shrink-0 accent-[var(--accent)]"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="truncate font-medium text-[var(--text-primary)]">{item.email}</div>
+                                <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
+                                  失败码: {item.failure_code || item.review_category || "-"} · 已尝试 {item.recovery_attempts ?? 0} 次
+                                  {isActive ? " · 恢复中" : item.recovery_exhausted ? " · 已耗尽（可手动重试）" : ""}
+                                  {cooling ? ` · 冷却至 ${new Date(nextAt * 1000).toLocaleTimeString()}` : ""}
+                                </div>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-1.5">
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={busy || isActive}
+                                  onClick={() => void triggerRecovery(item.resource_id, item.email)}
+                                >
+                                  {isActive ? "恢复中..." : item.recovery_exhausted ? "重新恢复" : "登录恢复"}
+                                </Button>
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={busy || isActive}
+                                  onClick={() => void deleteRecoveryRecords([item.resource_id])}
+                                  className="px-2 text-red-500 hover:text-red-600"
+                                  title="删除记录（归档邮箱资源）"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </Button>
+                              </div>
                             </div>
+                            {item.recovery_last_error ? (
+                              <div className="mt-1 truncate text-[10px] text-[var(--text-muted)]">上次错误: {item.recovery_last_error}</div>
+                            ) : null}
                           </div>
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            disabled={busy || isActive || Boolean(item.recovery_exhausted)}
-                            onClick={() => void triggerRecovery(item.resource_id, item.email)}
-                          >
-                            {isActive ? "恢复中..." : item.recovery_exhausted ? "已耗尽" : "登录恢复"}
-                          </Button>
                         </div>
-                        {item.recovery_last_error ? (
-                          <div className="mt-1 truncate text-[10px] text-[var(--text-muted)]">上次错误: {item.recovery_last_error}</div>
-                        ) : null}
+                      );
+                    })}
+                  </div>
+                  {pendingRecovery.length > PENDING_RECOVERY_PAGE_SIZE ? (
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="text-[var(--text-muted)]">
+                        第 {currentRecoveryPage} / {recoveryPageCount} 页 · 每页 {PENDING_RECOVERY_PAGE_SIZE} 条
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={currentRecoveryPage <= 1}
+                          onClick={() => setRecoveryPage((prev) => Math.max(1, prev - 1))}
+                        >
+                          <ChevronLeft className="mr-1 h-3.5 w-3.5" />上一页
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={currentRecoveryPage >= recoveryPageCount}
+                          onClick={() => setRecoveryPage((prev) => Math.min(recoveryPageCount, prev + 1))}
+                        >
+                          下一页<ChevronRight className="ml-1 h-3.5 w-3.5" />
+                        </Button>
                       </div>
-                    );
-                  })}
-                </div>
+                    </div>
+                  ) : null}
+                </>
               )}
             </div>
           </section>
+          ) : null}
         </div>
 
         <div className="space-y-5">
+          {activeTab === "config" ? (
           <section className="rounded-xl border border-[var(--border)] bg-[var(--bg-card)] p-4">
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-semibold text-[var(--text-primary)]">当前任务</h2>
@@ -996,6 +1271,7 @@ export default function AutoRegisterPage() {
               ))}
             </div>
           </section>
+          ) : null}
 
           <section className="rounded-xl border border-[var(--border)] bg-[var(--bg-card)] p-4">
             <div className="flex items-center justify-between">

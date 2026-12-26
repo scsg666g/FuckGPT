@@ -103,6 +103,7 @@ export default function TaskHistory() {
   const [total, setTotal] = useState(0);
   const [running, setRunning] = useState(0);
   const [offset, setOffset] = useState(0);
+  const [pageInput, setPageInput] = useState("1");
   const tableScroll = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState("");
   const [platform, setPlatform] = useState("");
@@ -207,6 +208,22 @@ export default function TaskHistory() {
 
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const currentPage = Math.floor(offset / PAGE_SIZE) + 1;
+
+  useEffect(() => {
+    setPageInput(String(currentPage));
+  }, [currentPage]);
+
+  const jumpToPage = () => {
+    if (busy) return;
+    const requested = Number.parseInt(pageInput, 10);
+    if (!Number.isFinite(requested)) {
+      setPageInput(String(currentPage));
+      return;
+    }
+    const targetPage = Math.min(pages, Math.max(1, requested));
+    setPageInput(String(targetPage));
+    setOffset((targetPage - 1) * PAGE_SIZE);
+  };
 
   const deleteRecords = async (ids: string[]) => {
     if (!ids.length || busy) return;
@@ -477,7 +494,7 @@ export default function TaskHistory() {
           <span>
             {t("taskHistory.page", { current: currentPage, total: pages })}
           </span>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap items-center justify-end gap-2">
             <Button
               variant="outline"
               size="sm"
@@ -486,6 +503,29 @@ export default function TaskHistory() {
             >
               {t("taskHistory.prevPage")}
             </Button>
+            <form
+              className="flex items-center gap-1.5"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (!busy) jumpToPage();
+              }}
+            >
+              <label htmlFor="task-page-input" className="sr-only">跳转页码</label>
+              <input
+                id="task-page-input"
+                type="number"
+                min={1}
+                max={pages}
+                inputMode="numeric"
+                value={pageInput}
+                disabled={busy}
+                onChange={(event) => setPageInput(event.target.value)}
+                onBlur={jumpToPage}
+                className="control-surface h-8 w-16 px-2 text-center text-xs tabular-nums"
+                aria-label={`页码，共 ${pages} 页`}
+              />
+              <span className="text-[var(--text-muted)]">/ {pages}</span>
+            </form>
             <Button
               variant="outline"
               size="sm"

@@ -21,6 +21,7 @@ from core.db import (
     save_account,
 )
 from core.mailbox_lifecycle import (
+    RESOURCE_ARCHIVED,
     RESOURCE_BOUND,
     RESOURCE_PENDING_REVIEW,
 )
@@ -139,6 +140,46 @@ def clear_recovery_failure(resource_id: int) -> None:
         resource.set_metadata(metadata)
         session.add(resource)
         session.commit()
+
+
+def allow_manual_recovery(resource_id: int) -> None:
+    """Clear exhausted/cooldown flags so the operator can retry manually."""
+    with Session(engine) as session:
+        resource = session.get(MailboxResourceModel, int(resource_id))
+        if resource is None or resource.status != RESOURCE_PENDING_REVIEW:
+            return
+        metadata = resource.get_metadata()
+        changed = False
+        if metadata.get("recovery_exhausted"):
+            metadata.pop("recovery_exhausted", None)
+            changed = True
+        if float(metadata.get("recovery_next_at") or 0) > 0:
+            metadata["recovery_next_at"] = 0.0
+            changed = True
+        if not changed:
+            return
+        resource.set_metadata(metadata)
+        resource.updated_at = _utcnow()
+        session.add(resource)
+        session.commit()
+
+
+def delete_pending_recovery_resource(resource_id: int) -> bool:
+    """Remove one record from the pending-review list by archiving the resource."""
+    with Session(engine) as session:
+        resource = session.get(MailboxResourceModel, int(resource_id))
+        if resource is None or resource.status != RESOURCE_PENDING_REVIEW:
+            return False
+        metadata = resource.get_metadata()
+        metadata["pending_review_deleted_at"] = _utcnow_iso()
+        metadata["pending_review_deleted_reason"] = "用户从待复核恢复列表删除"
+        metadata.pop("recovery_next_at", None)
+        resource.set_metadata(metadata)
+        resource.status = RESOURCE_ARCHIVED
+        resource.updated_at = _utcnow()
+        session.add(resource)
+        session.commit()
+        return True
 
 
 def _bind_recovered_account(resource_id: int, *, account_id: int, email: str) -> None:
@@ -531,6 +572,7 @@ def recover_pending_mailbox(
             steps.append("passwordless_login:ok")
             log("邮箱验证码登录成功")
             if not password_saved:
+                reset_succeeded = False
                 try:
                     log("登录成功，尝试通过邮箱验证码重置为新密码...")
                     worker = _new_login_worker(proxy, log)
@@ -547,6 +589,7 @@ def recover_pending_mailbox(
                         )
                     finally:
                         _close_worker(worker)
+                    reset_succeeded = True
                     password_saved = True
                     steps.append("reset_password_after_login:ok")
                     log("密码已重置为新密码")
@@ -554,6 +597,81 @@ def recover_pending_mailbox(
                     error = str(exc)[:240]
                     steps.append(f"reset_password_after_login:{error}")
                     log(f"登录成功，但设置新密码失败（账号仍可按本次登录 token 恢复）: {error}")
+                if reset_succeeded:
+                    final_totp_secret = str(
+                        login_result.get("totp_secret")
+                        or existing_totp_secret
+                        or ""
+                    )
+                    final_enable_2fa = bool(enable_2fa) and not final_totp_secret
+                    login_result = None
+                    relogin_errors: list[str] = []
+                    log("密码重置成功，正在使用新密码重新登录以获取最终有效凭据...")
+                    try:
+                        worker = _new_login_worker(proxy, log)
+                        try:
+                            otp_cb = _make_otp_callback(
+                                mailbox, mailbox_account, otp_timeout=max(int(otp_timeout), 30),
+                                label="登录", log_fn=log,
+                            )
+                            login_result = worker.login_existing(
+                                email=email,
+                                password=password,
+                                totp_secret=final_totp_secret,
+                                otp_callback=otp_cb,
+                                enable_2fa=final_enable_2fa,
+                            )
+                        finally:
+                            _close_worker(worker)
+                        steps.append("relogin_after_reset_password:ok")
+                    except Exception as exc:
+                        relogin_errors.append(str(exc)[:240])
+                        steps.append(
+                            f"relogin_after_reset_password:{relogin_errors[-1]}"
+                        )
+                        log(
+                            "新密码登录失败，尝试使用邮箱验证码重新登录获取最终凭据: "
+                            f"{relogin_errors[-1]}"
+                        )
+                    if login_result is None:
+                        try:
+                            worker = _new_login_worker(proxy, log)
+                            try:
+                                otp_cb = _make_otp_callback(
+                                    mailbox, mailbox_account, otp_timeout=max(int(otp_timeout), 30),
+                                    label="登录", log_fn=log,
+                                )
+                                login_result = worker.login_existing(
+                                    email=email,
+                                    password="",
+                                    totp_secret=final_totp_secret,
+                                    otp_callback=otp_cb,
+                                    enable_2fa=final_enable_2fa,
+                                )
+                            finally:
+                                _close_worker(worker)
+                            steps.append("passwordless_relogin_after_reset_password:ok")
+                        except Exception as exc:
+                            error = str(exc)[:240]
+                            relogin_errors.append(error)
+                            steps.append(
+                                f"passwordless_relogin_after_reset_password:{error}"
+                            )
+                            log(f"邮箱验证码重新登录失败: {error}")
+                    if login_result is None:
+                        error = "；".join(relogin_errors) or "密码已重置但重新登录未完成"
+                        errors.append(f"方案B改密后重新登录失败: {error}")
+                        log(f"密码重置成功但重新登录失败，不保存已失效旧 token: {error[:300]}")
+                    else:
+                        if final_totp_secret:
+                            login_result["totp_secret"] = (
+                                str(login_result.get("totp_secret") or "") or final_totp_secret
+                            )
+                            login_result["totp_enabled"] = True
+                            login_result["mfa_enabled"] = True
+                            if not login_result.get("totp_setup_status"):
+                                login_result["totp_setup_status"] = "already_enabled"
+                        log("已使用新密码重新登录并获取最终有效凭据")
         except Exception as exc:
             error = str(exc)[:300]
             errors.append(f"方案B失败: {error}")
@@ -561,7 +679,7 @@ def recover_pending_mailbox(
             log(f"方案 B 失败: {error}")
 
     # 方案 C：post_login_add_password 补设密码后登录
-    if login_result is None:
+    if login_result is None and not password_saved:
         try:
             log("恢复方案 C: 尝试补设密码流程...")
             worker = _new_login_worker(proxy, log)
@@ -611,7 +729,7 @@ def recover_pending_mailbox(
             "email": email,
             "error": error[:500],
             "steps": steps,
-            "password_saved": False,
+            "password_saved": password_saved,
         }
     if existing_totp_secret:
         if not login_result.get("totp_secret"):

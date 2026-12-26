@@ -30,6 +30,7 @@ class AutoRegisterConfigRequest(BaseModel):
     auto_register_recovery_proxy_value: Optional[str] = None
     auto_register_recovery_otp_timeout_seconds: Optional[int] = Field(default=None, ge=30, le=1800)
     auto_register_recovery_enable_2fa: Optional[bool] = None
+    auto_register_recovery_concurrency: Optional[int] = Field(default=None, ge=1, le=10)
     auto_register_recovery_max_attempts: Optional[int] = Field(default=None, ge=1, le=10)
     auto_register_recovery_cooldown_seconds: Optional[int] = Field(default=None, ge=0, le=86400)
 
@@ -42,6 +43,14 @@ class RecoverMailboxRequest(BaseModel):
     resource_id: int = Field(ge=1)
 
 
+class RecoverMailboxesRequest(BaseModel):
+    resource_ids: list[int] = Field(min_length=1, max_length=200)
+
+
+class DeleteRecoveryRecordsRequest(BaseModel):
+    resource_ids: list[int] = Field(min_length=1, max_length=200)
+
+
 @router.get("/status")
 def get_auto_register_status():
     return auto_register_service.snapshot()
@@ -51,10 +60,6 @@ def get_auto_register_status():
 def update_auto_register_config(body: AutoRegisterConfigRequest):
     data = body.model_dump(exclude_none=True)
     saved = save_auto_register_config(data)
-    if saved["auto_register_enabled"]:
-        auto_register_service.start()
-    else:
-        auto_register_service.stop()
     return {"ok": True, "config": saved, "status": auto_register_service.snapshot()}
 
 
@@ -80,4 +85,18 @@ def reset_auto_register_retries(body: ResetRetriesRequest | None = None):
 @router.post("/recover")
 def trigger_pending_mailbox_recovery(body: RecoverMailboxRequest):
     result = auto_register_service.start_recovery(int(body.resource_id), manual=True)
+    return {**result, "status": auto_register_service.snapshot()}
+
+
+@router.post("/recover-batch")
+def trigger_pending_mailboxes_recovery(body: RecoverMailboxesRequest):
+    resource_ids = [int(item) for item in body.resource_ids]
+    result = auto_register_service.start_recoveries(resource_ids, manual=True)
+    return {**result, "status": auto_register_service.snapshot()}
+
+
+@router.post("/recovery/delete")
+def delete_pending_recovery_records(body: DeleteRecoveryRecordsRequest):
+    resource_ids = [int(item) for item in body.resource_ids]
+    result = auto_register_service.delete_recoveries(resource_ids)
     return {**result, "status": auto_register_service.snapshot()}

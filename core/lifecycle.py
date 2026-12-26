@@ -260,6 +260,7 @@ class LifecycleManager:
         from application.tasks import (
             CPA_SCHEDULED_PUSH_SOURCE,
             TASK_TYPE_ACCOUNT_PUSH,
+            TASK_TYPE_REGISTER,
             TERMINAL_TASK_STATUSES,
             create_account_push_task,
         )
@@ -287,6 +288,11 @@ class LifecycleManager:
                 .where(func.json_extract(TaskModel.payload_json, "$.source") == CPA_SCHEDULED_PUSH_SOURCE)
                 .order_by(TaskModel.created_at.desc(), TaskModel.id.desc()).limit(1)
             ).first()
+            active_register_task_ids = set(session.exec(
+                select(TaskModel.id)
+                .where(TaskModel.platform == "chatgpt", TaskModel.type == TASK_TYPE_REGISTER)
+                .where(~TaskModel.status.in_(list(TERMINAL_TASK_STATUSES)))
+            ).all())
         if previous:
             if previous.status not in TERMINAL_TASK_STATUSES:
                 return
@@ -298,7 +304,11 @@ class LifecycleManager:
 
         self._next_cpa_push = now + interval
         limit = schedule.batch_size + 1 if schedule.batch_size else None
-        account_ids = AccountsRepository().list_unpushed_ids("chatgpt", limit=limit)
+        account_ids = AccountsRepository().list_unpushed_ids(
+            "chatgpt",
+            limit=limit,
+            exclude_registration_task_ids=active_register_task_ids,
+        )
         self._cpa_push_backlog = False
         if not account_ids:
             return

@@ -25,6 +25,8 @@ from core.proxy_chain import get_front_proxy_url
 from core.worker_proxy import WorkerProxyManager, WorkerProxyPolicy
 from infrastructure.provider_settings_repository import ProviderSettingsRepository
 from services.mailbox_recovery import (
+    allow_manual_recovery,
+    delete_pending_recovery_resource,
     get_recoverable_resource,
     list_pending_recoverable_resources,
     record_recovery_failure,
@@ -79,6 +81,11 @@ class AutoRegisterService:
             "recovery_failed": 0,
         }
         self._recovery_active: dict[int, dict[str, Any]] = {}
+        self._recovery_queue: deque[int] = deque()
+        self._recovery_items: dict[int, dict[str, Any]] = {}
+        self._recovery_running: dict[int, threading.Thread] = {}
+        self._recovery_wakeup = threading.Event()
+        self._recovery_dispatcher: threading.Thread | None = None
         self._idle_signature = ""
         self._last_idle_log_at = 0.0
 
@@ -203,7 +210,10 @@ class AutoRegisterService:
 
     def start_recovery(self, resource_id: int, *, manual: bool = False) -> dict[str, Any]:
         rid = int(resource_id)
+        if manual:
+            allow_manual_recovery(rid)
         item = get_recoverable_resource(rid)
+        dispatcher = None
         with self._lock:
             if rid in self._recovery_active:
                 return {
@@ -217,16 +227,20 @@ class AutoRegisterService:
                 "email": item.get("email") or "",
                 "started_at": time.time(),
                 "manual": bool(manual),
-                "status": "running",
+                "status": "queued",
             }
-        cfg = get_auto_register_config()
-        thread = threading.Thread(
-            target=self._recovery_worker,
-            args=(rid, item, cfg),
-            name=f"mailbox-recovery-{rid}",
-            daemon=True,
-        )
-        thread.start()
+            self._recovery_queue.append(rid)
+            self._recovery_items[rid] = item
+            if self._recovery_dispatcher is None or not self._recovery_dispatcher.is_alive():
+                self._recovery_dispatcher = threading.Thread(
+                    target=self._recovery_dispatch_loop,
+                    name="mailbox-recovery-dispatch",
+                    daemon=True,
+                )
+                dispatcher = self._recovery_dispatcher
+            self._recovery_wakeup.set()
+        if dispatcher is not None:
+            dispatcher.start()
         source = "手动" if manual else "自动"
         self._log(
             f"启动{source}待复核邮箱登录恢复: {item.get('email')}（resource #{rid}，"
@@ -238,12 +252,172 @@ class AutoRegisterService:
         return {
             "ok": True,
             "started": True,
-            "message": "登录恢复任务已启动",
+            "message": "登录恢复任务已加入队列",
             "resource": item,
+        }
+
+    def _recovery_dispatch_loop(self) -> None:
+        while True:
+            to_start: list[tuple[int, dict[str, Any], threading.Thread]] = []
+            with self._lock:
+                for rid, thread in list(self._recovery_running.items()):
+                    if not thread.is_alive():
+                        self._recovery_running.pop(rid, None)
+                cfg = get_auto_register_config()
+                limit = max(
+                    1,
+                    min(10, int(cfg.get("auto_register_recovery_concurrency") or 1)),
+                )
+                while len(self._recovery_running) < limit and self._recovery_queue:
+                    rid = self._recovery_queue.popleft()
+                    item = self._recovery_items.pop(rid, None)
+                    entry = self._recovery_active.get(rid)
+                    if entry is None or item is None:
+                        continue
+                    entry["status"] = "running"
+                    entry["started_at"] = time.time()
+                    thread = threading.Thread(
+                        target=self._recovery_thread_entry,
+                        args=(rid, item, cfg),
+                        name=f"mailbox-recovery-{rid}",
+                        daemon=True,
+                    )
+                    self._recovery_running[rid] = thread
+                    to_start.append((rid, item, thread))
+                if not self._recovery_running and not self._recovery_queue:
+                    self._recovery_dispatcher = None
+                    self._recovery_wakeup.clear()
+                    return
+            for _rid, _item, thread in to_start:
+                thread.start()
+            self._recovery_wakeup.wait(0.5)
+            self._recovery_wakeup.clear()
+
+    def _recovery_thread_entry(
+        self,
+        resource_id: int,
+        item: dict[str, Any],
+        cfg: dict[str, Any],
+    ) -> None:
+        try:
+            self._recovery_worker(resource_id, item, cfg)
+        except Exception as exc:
+            with self._lock:
+                self._recovery_active.pop(resource_id, None)
+            self._log(
+                f"待复核恢复调度异常: resource #{resource_id}：{str(exc)[:200]}",
+                "error",
+                resource_id=resource_id,
+            )
+        finally:
+            self._recovery_wakeup.set()
+
+    def start_recoveries(
+        self,
+        resource_ids: list[int],
+        *,
+        manual: bool = True,
+    ) -> dict[str, Any]:
+        started: list[int] = []
+        skipped: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for raw in resource_ids or []:
+            try:
+                rid = int(raw)
+            except (TypeError, ValueError):
+                skipped.append({"resource_id": raw, "reason": "无效的资源编号"})
+                continue
+            if rid <= 0 or rid in seen:
+                continue
+            seen.add(rid)
+            try:
+                result = self.start_recovery(rid, manual=manual)
+            except Exception as exc:
+                skipped.append({"resource_id": rid, "reason": str(exc)[:200]})
+                continue
+            if result.get("started"):
+                started.append(rid)
+            else:
+                skipped.append(
+                    {"resource_id": rid, "reason": str(result.get("message") or "未启动")}
+                )
+        limit = max(
+            1,
+            min(
+                10,
+                int(get_auto_register_config().get("auto_register_recovery_concurrency") or 1),
+            ),
+        )
+        if started:
+            self._log(
+                f"批量提交待复核邮箱登录恢复: {len(started)} 个任务（并发上限 {limit}）",
+                "info",
+            )
+        if started:
+            message = f"已提交 {len(started)} 个登录恢复任务（并发上限 {limit}）"
+            if skipped:
+                message += f"；跳过 {len(skipped)} 个"
+        elif skipped:
+            message = f"未启动恢复任务：{skipped[0].get('reason') or '无可用记录'}"
+        else:
+            message = "未选择有效的待复核邮箱"
+        return {
+            "ok": bool(started),
+            "started": started,
+            "skipped": skipped,
+            "message": message,
+        }
+
+    def delete_recoveries(self, resource_ids: list[int]) -> dict[str, Any]:
+        deleted: list[int] = []
+        skipped: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for raw in resource_ids or []:
+            try:
+                rid = int(raw)
+            except (TypeError, ValueError):
+                skipped.append({"resource_id": raw, "reason": "无效的资源编号"})
+                continue
+            if rid <= 0 or rid in seen:
+                continue
+            seen.add(rid)
+            with self._lock:
+                active = rid in self._recovery_active
+            if active:
+                skipped.append({"resource_id": rid, "reason": "该邮箱正在恢复中，暂不能删除"})
+                continue
+            try:
+                removed = delete_pending_recovery_resource(rid)
+            except Exception as exc:
+                skipped.append({"resource_id": rid, "reason": str(exc)[:200]})
+                continue
+            if removed:
+                deleted.append(rid)
+            else:
+                skipped.append({"resource_id": rid, "reason": "记录不存在或已不在待复核列表"})
+        if deleted:
+            self._log(
+                f"已从待复核恢复列表删除 {len(deleted)} 条记录（邮箱资源已归档）",
+                "info",
+            )
+        if deleted:
+            message = f"已删除 {len(deleted)} 条待复核记录（已归档）"
+            if skipped:
+                message += f"；跳过 {len(skipped)} 条"
+        else:
+            message = f"未删除任何记录：{skipped[0].get('reason') if skipped else '未选择有效记录'}"
+        return {
+            "ok": bool(deleted),
+            "deleted": deleted,
+            "skipped": skipped,
+            "message": message,
         }
 
     def _recovery_worker(self, resource_id: int, item: dict[str, Any], cfg: dict[str, Any]) -> None:
         email = str(item.get("email") or "")
+        with self._lock:
+            if resource_id in self._recovery_active:
+                self._recovery_active[resource_id]["status"] = "running"
         lease = None
         result: dict[str, Any] = {"ok": False, "error": "恢复流程未完成"}
         try:
@@ -329,9 +503,15 @@ class AutoRegisterService:
     def _maybe_auto_recovery(self, cfg: dict[str, Any]) -> None:
         if not cfg.get("auto_register_recovery_enabled"):
             return
+        limit = max(
+            1,
+            min(10, int(cfg.get("auto_register_recovery_concurrency") or 1)),
+        )
         with self._lock:
-            if self._recovery_active or self._active:
-                return
+            active_ids = set(self._recovery_active)
+            slots = max(limit - len(active_ids), 0)
+        if slots <= 0:
+            return
         max_attempts = int(cfg.get("auto_register_recovery_max_attempts") or 2)
         now = time.time()
         try:
@@ -339,7 +519,11 @@ class AutoRegisterService:
         except Exception as exc:
             self._log(f"读取待复核邮箱列表失败: {str(exc)[:200]}", "warning")
             return
+        started = 0
         for item in pending:
+            rid = int(item.get("resource_id") or 0)
+            if rid <= 0 or rid in active_ids:
+                continue
             if item.get("recovery_exhausted"):
                 continue
             if int(item.get("recovery_attempts") or 0) >= max_attempts:
@@ -352,11 +536,15 @@ class AutoRegisterService:
                     f"（失败码 {item.get('failure_code') or '-'}，上次错误 "
                     f"{str(item.get('recovery_last_error') or item.get('last_failure_reason') or '-')[:120]}）",
                     "info",
-                    resource_id=item.get("resource_id"),
+                    resource_id=rid,
                     email=item.get("email"),
                 )
-                self.start_recovery(int(item.get("resource_id") or 0), manual=False)
-                return
+                result = self.start_recovery(rid, manual=False)
+                if result.get("started"):
+                    active_ids.add(rid)
+                    started += 1
+                if started >= slots:
+                    return
             except Exception as exc:
                 self._log(f"自动启动恢复失败: {str(exc)[:200]}", "warning")
 
@@ -744,8 +932,7 @@ class AutoRegisterService:
                                 f"检查间隔 {cfg.get('auto_register_poll_seconds')} 秒",
                                 "info",
                             )
-                if not candidates and slots > 0 and not active_emails:
-                    self._maybe_auto_recovery(cfg)
+                self._maybe_auto_recovery(cfg)
                 if self._stop_event.wait(max(int(cfg.get("auto_register_poll_seconds") or 15), 2)):
                     break
         except Exception as exc:
@@ -816,7 +1003,8 @@ class AutoRegisterService:
                 "stats": dict(self._stats),
                 "recovery": {
                     "enabled": bool(cfg.get("auto_register_recovery_enabled")),
-                    "pending": pending_recovery[:100],
+                    "concurrency": int(cfg.get("auto_register_recovery_concurrency") or 1),
+                    "pending": pending_recovery,
                     "active": active_recovery,
                     "pending_count": len(pending_recovery),
                 },

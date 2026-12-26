@@ -51,7 +51,7 @@ export default function UpdateBanner() {
   }
 
   return (
-    <div className="mb-3 flex items-center justify-between gap-3 rounded-lg border border-[var(--accent-edge)] bg-[var(--accent-soft)] px-4 py-2.5 text-sm">
+    <div className="update-banner mb-3 flex items-center justify-between gap-3 rounded-lg border border-[var(--accent-edge)] bg-[var(--accent-soft)] px-4 py-2.5 text-sm">
       <div className="flex items-center gap-2 min-w-0">
         <Sparkles className="h-4 w-4 text-[var(--accent)] shrink-0" />
         <span className="text-[var(--text-primary)] truncate">

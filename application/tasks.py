@@ -28,7 +28,15 @@ from core.account_graph import (
 from core.base_platform import AccountStatus, RegisterConfig
 from core.config_store import config_store
 from core.datetime_utils import format_local_clock, serialize_datetime
-from core.db import AccountModel, AccountStatusModel, TaskEventModel, TaskModel, engine, save_account
+from core.db import (
+    AccountModel,
+    AccountSecurityProfileModel,
+    AccountStatusModel,
+    TaskEventModel,
+    TaskModel,
+    engine,
+    save_account,
+)
 from core.network_retry import is_retryable_network_error
 from core.platform_accounts import build_platform_account
 from core.proxy_chain import chain_proxy_url
@@ -1862,6 +1870,28 @@ def _resolve_post_registration_2fa_proxy(
     raise RuntimeError(f"不支持的 2FA 代理模式: {mode}")
 
 
+def _clear_account_registration_task(account_id: int) -> None:
+    """Allow scheduled push only after the account's registration flow is done."""
+    account_id = int(account_id or 0)
+    if account_id <= 0:
+        return
+    try:
+        with Session(engine) as session:
+            profile = session.get(AccountSecurityProfileModel, account_id)
+            if profile is None:
+                return
+            raw = profile.get_raw()
+            if "registration_task_id" not in raw:
+                return
+            raw.pop("registration_task_id", None)
+            profile.set_raw(raw)
+            profile.updated_at = _utcnow()
+            session.add(profile)
+            session.commit()
+    except Exception:
+        pass
+
+
 def _post_registration_enable_2fa(
     platform,
     account,
@@ -2256,6 +2286,7 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
         proxy_lease = None
         allocation_id = ""
         allocation_succeeded = False
+        saved_account_id = 0
         failure_reason = ""
         existing_account_failure = False
         worker_traffic_events: list[dict[str, Any]] = []
@@ -2615,8 +2646,18 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
             if logger.is_cancel_requested():
                 return "__cancel_requested__"
             with Session(engine) as registration_session:
+                extra_payload = dict(account.extra or {})
+                if task_id:
+                    existing_security_raw = extra_payload.get("security_raw")
+                    security_raw = (
+                        dict(existing_security_raw)
+                        if isinstance(existing_security_raw, dict)
+                        else {}
+                    )
+                    security_raw["registration_task_id"] = task_id
+                    extra_payload["security_raw"] = security_raw
                 account.extra = {
-                    **dict(account.extra or {}),
+                    **extra_payload,
                     "account_source": "registration",
                     "registration_executor": str(payload.get("executor_type") or ""),
                 }
@@ -2783,6 +2824,8 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                         outcome=ALLOCATION_CANCELLED if cancelled else ALLOCATION_FAILED,
                         reason=failure_reason or ("任务已取消" if cancelled else "注册未成功"),
                     )
+            if saved_account_id:
+                _clear_account_registration_task(saved_account_id)
             if proxy_lease is not None:
                 proxy_lease.release()
             _flush_worker_traffic(None)

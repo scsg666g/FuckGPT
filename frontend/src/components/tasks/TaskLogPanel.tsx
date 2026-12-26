@@ -367,7 +367,7 @@ export function TaskLogPanel({
   };
 
   return (
-    <div className="flex min-h-0 flex-col gap-4">
+    <div className="task-log-panel flex min-h-0 flex-col gap-4">
       <div className="grid gap-3 md:grid-cols-3">
         <div className={`rounded-2xl border px-4 py-3 ${statusTone}`}>
           <div className="text-[11px] uppercase tracking-[0.18em] opacity-70">
@@ -464,7 +464,7 @@ export function TaskLogPanel({
       <div
         ref={logViewportRef}
         onScroll={handleLogScroll}
-        className="h-[min(52vh,560px)] min-h-[260px] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-3 font-mono text-xs"
+        className="task-log-viewport h-[min(52vh,560px)] min-h-[260px] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-3 font-mono text-xs"
       >
         {loadError ? (
           <div className="rounded-lg border border-red-400/30 bg-red-500/10 px-3 py-2 text-red-300">

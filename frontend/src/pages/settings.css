@@ -6,6 +6,18 @@
   border: 1px solid var(--border);
   border-radius: 16px;
   box-shadow: var(--shadow-soft);
+  position: relative;
+  overflow: hidden;
+}
+.settings-section::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 12%;
+  right: 12%;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--accent-strong), transparent);
+  opacity: .5;
 }
 .setting-row {
   display: grid;
@@ -23,6 +35,8 @@
   padding: 3px;
   background: var(--text-muted);
   border-radius: 20px;
+  box-shadow: 0 0 0 1px rgba(var(--accent-strong-rgb), .18), inset 0 0 10px rgba(0, 0, 0, .18);
+  transition: background .2s ease, box-shadow .2s ease, transform .2s ease;
 }
 .setting-switch::after {
   content: "";
@@ -33,7 +47,8 @@
   border-radius: 50%;
   transition: transform .18s;
 }
-.setting-switch:checked { background: var(--accent); }
+.setting-switch:hover { transform: scale(1.04); }
+.setting-switch:checked { background: var(--accent); box-shadow: 0 0 16px rgba(var(--accent-rgb), .3); }
 .setting-switch:checked::after { transform: translateX(15px); }
 .theme-picker {
   display: grid;
@@ -76,6 +91,7 @@
   margin-bottom: 10px;
   border-radius: 8px;
   background: #e6e9f4;
+  box-shadow: inset 0 0 0 1px rgba(var(--accent-rgb), .18), 0 0 18px rgba(var(--accent-rgb), .08);
 }
 .sample-window {
   --frame: #e6e9f4;

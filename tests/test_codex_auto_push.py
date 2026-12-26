@@ -15,7 +15,13 @@ from application.provider_settings import (
     ProviderSettingsService,
 )
 from core.base_platform import Account
-from core.db import AccountPushDeliveryModel, TaskModel, engine, save_account
+from core.db import (
+    AccountPushDeliveryModel,
+    AccountSecurityProfileModel,
+    TaskModel,
+    engine,
+    save_account,
+)
 from core.lifecycle import LifecycleManager
 from domain.accounts import AccountExportSelection
 from domain.actions import ActionExecutionResult
@@ -182,6 +188,58 @@ def test_cpa_schedule_fields_reject_fractional_values(key):
         ProviderSettingsService().save_setting({
             "provider_type": "push", "provider_key": "cpa", "config": {key: "1.5"},
         })
+
+
+def test_scheduled_cpa_push_waits_for_active_registration_task():
+    _configure_cpa(auto_push=False, interval="2")
+    register_task = tasks_module.create_register_task(
+        {"platform": "chatgpt", "count": 1, "concurrency": 1, "extra": {}}
+    )
+    register_task_id = str(register_task["id"])
+    account = save_account(Account(
+        platform="chatgpt",
+        email="pending-registration@example.com",
+        password="Password123!",
+        extra={"security_raw": {"registration_task_id": register_task_id}},
+    ))
+    lifecycle = LifecycleManager()
+    lifecycle._schedule_cpa_push(0)
+    lifecycle._schedule_cpa_push(2)
+    with Session(engine) as session:
+        queued = session.exec(
+            select(TaskModel).where(TaskModel.type == tasks_module.TASK_TYPE_ACCOUNT_PUSH)
+        ).all()
+        assert queued == []
+
+    with Session(engine) as session:
+        task = session.get(TaskModel, register_task_id)
+        task.status = tasks_module.TASK_STATUS_SUCCEEDED
+        task.finished_at = datetime.now(timezone.utc)
+        session.add(task)
+        session.commit()
+
+    lifecycle._schedule_cpa_push(4)
+    with Session(engine) as session:
+        task, = session.exec(
+            select(TaskModel).where(TaskModel.type == tasks_module.TASK_TYPE_ACCOUNT_PUSH)
+        ).all()
+        assert task.get_payload()["account_ids"] == [account.id]
+
+
+def test_registration_task_marker_is_persisted_and_cleared():
+    account = save_account(Account(
+        platform="chatgpt",
+        email="marker-clear@example.com",
+        password="Password123!",
+        extra={"security_raw": {"registration_task_id": "task_marker"}},
+    ))
+    with Session(engine) as session:
+        profile = session.get(AccountSecurityProfileModel, account.id)
+        assert profile.get_raw()["registration_task_id"] == "task_marker"
+    tasks_module._clear_account_registration_task(account.id)
+    with Session(engine) as session:
+        profile = session.get(AccountSecurityProfileModel, account.id)
+        assert "registration_task_id" not in profile.get_raw()
 
 
 @pytest.mark.parametrize("delay", [0, 5])

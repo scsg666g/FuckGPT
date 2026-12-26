@@ -24,6 +24,7 @@ DEFAULTS: dict[str, str] = {
     "auto_register_recovery_proxy_value": "",
     "auto_register_recovery_otp_timeout_seconds": "180",
     "auto_register_recovery_enable_2fa": "true",
+    "auto_register_recovery_concurrency": "2",
     "auto_register_recovery_max_attempts": "2",
     "auto_register_recovery_cooldown_seconds": "600",
 }
@@ -94,6 +95,9 @@ def normalize_auto_register_config(values: dict[str, Any]) -> dict[str, Any]:
             merged["auto_register_recovery_otp_timeout_seconds"], 180, 30, 1800
         ),
         "auto_register_recovery_enable_2fa": _truthy(merged["auto_register_recovery_enable_2fa"]),
+        "auto_register_recovery_concurrency": _bounded_int(
+            merged["auto_register_recovery_concurrency"], 2, 1, 10
+        ),
         "auto_register_recovery_max_attempts": _bounded_int(
             merged["auto_register_recovery_max_attempts"], 2, 1, 10
         ),
