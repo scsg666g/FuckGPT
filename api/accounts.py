@@ -338,6 +338,25 @@ def enable_2fa_batch(body: Enable2FABatchRequest):
         raise HTTPException(400, str(exc)) from exc
 
 
+@router.post("/reset-password/batch")
+def reset_password_batch(body: ReloginBatchRequest):
+    try:
+        records = AccountsRepository().select_for_export(
+            _selection(body)
+        )
+        task = create_relogin_batch_task(
+            platform=body.platform or "chatgpt",
+            account_ids=[int(item.id or 0) for item in records],
+            params=dict(body.params or {}),
+            concurrency=body.concurrency,
+            action_id="reset_password",
+        )
+        task_runtime.wake_up()
+        return task
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 @router.post("/import")
 def import_accounts(body: ImportRequest):
     return service.import_accounts(body.platform, body.lines)

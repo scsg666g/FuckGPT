@@ -798,3 +798,37 @@ def test_protocol_login_methods_parser():
         }
     }) == {"passwordless_otp", "password"}
     assert _login_methods({"page": {"type": "email_otp_verification"}}) == set()
+
+
+def test_relogin_batch_executes_reset_password_action(monkeypatch):
+    saved = save_account(AccountModel(platform="chatgpt", email="batch-reset@example.com", password="Secret123!"))
+    calls = []
+
+    def fake_action(**kwargs):
+        calls.append(kwargs)
+        return ActionExecutionResult(
+            ok=True,
+            data={"message": "密码已重置", "registration_auth_mode": "password_totp"},
+        )
+
+    monkeypatch.setattr(tasks_module, "_execute_runtime_action_with_worker_proxy", fake_action)
+    monkeypatch.setattr(
+        tasks_module,
+        "_refresh_account_after_relogin",
+        lambda account_id, logger, **kwargs: {"ok": True},
+    )
+    logger = _FakeLogger()
+    tasks_module._execute_relogin_batch_task(
+        {
+            "platform": "chatgpt",
+            "account_ids": [int(saved.id)],
+            "action_id": "reset_password",
+            "params": {"platform_proxy_mode": "manual"},
+            "concurrency": 1,
+        },
+        logger,
+    )
+
+    assert calls[0]["action_id"] == "reset_password"
+    assert logger.result_data["success"] == 1
+    assert any("批量重置密码" in str(item[1]) for item in logger.events)

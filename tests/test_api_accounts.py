@@ -1606,3 +1606,32 @@ def test_account_traffic_summary_api(client):
     assert traffic["events"][0]["stage"] == "register"
     listed = client.get("/api/accounts", params={"platform": "chatgpt", "page_size": 20}).json()
     assert listed["items"][0]["traffic"]["total_bytes"] == 6300
+
+
+def test_reset_password_batch_endpoint_creates_action_task(client, monkeypatch):
+    from api import accounts as accounts_api
+
+    account_id = _create_account(email="reset-password-batch@test.com")
+    captured: dict = {}
+
+    def fake_create_task(**kwargs):
+        captured.update(kwargs)
+        return {"task_id": "task-reset-password"}
+
+    monkeypatch.setattr(accounts_api, "create_relogin_batch_task", fake_create_task)
+    monkeypatch.setattr(accounts_api.task_runtime, "wake_up", lambda: None)
+    response = client.post(
+        "/api/accounts/reset-password/batch",
+        json={
+            "platform": "chatgpt",
+            "ids": [account_id],
+            "params": {"platform_proxy_mode": "manual", "platform_proxy_value": "http://127.0.0.1:7890"},
+            "concurrency": 2,
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["task_id"] == "task-reset-password"
+    assert captured["action_id"] == "reset_password"
+    assert captured["account_ids"] == [account_id]
+    assert captured["concurrency"] == 2
+    assert captured["params"]["platform_proxy_mode"] == "manual"

@@ -2669,6 +2669,8 @@ export default function Accounts() {
   const [batchRefreshing, setBatchRefreshing] = useState(false)
   const [batchCodexAuthorizing, setBatchCodexAuthorizing] = useState(false)
   const [batchTwoFAEnabling, setBatchTwoFAEnabling] = useState(false)
+  const [batchReloginStarting, setBatchReloginStarting] = useState(false)
+  const [batchResetPasswordStarting, setBatchResetPasswordStarting] = useState(false)
   const [showRefreshOptions, setShowRefreshOptions] = useState(false)
   const [batchTask, setBatchTask] = useState<{ taskId: string; title: string } | null>(null)
   const [batchTaskStatus, setBatchTaskStatus] = useState<string | null>(null)
@@ -2913,6 +2915,54 @@ export default function Accounts() {
   const refreshProxyLabel = batchProxyMode === 'manual'
     ? `手动代理 ${batchProxyValue.trim() || '未填写'}`
     : (batchProxyMode === 'proxy_service' ? '代理服务' : '直连')
+  const startBatchSelectedAction = async (kind: 'relogin' | 'reset_password') => {
+    if (selectedCount === 0) return
+    const label = kind === 'relogin' ? '重新登录（密码+2FA 刷新）' : '重置密码（邮箱+2FA）'
+    const confirmText = kind === 'relogin'
+      ? `为已选 ${selectedCount} 个账号重新登录（密码+2FA 刷新）？\n\n将按当前代理设置登录并刷新 Token/额度。`
+      : `为已选 ${selectedCount} 个账号重置密码（邮箱+2FA）？\n\n将生成新密码并保存，再通过邮箱验证码/2FA 完成重置。`
+    if (!window.confirm(confirmText)) return
+    const setStarting = kind === 'relogin' ? setBatchReloginStarting : setBatchResetPasswordStarting
+    setStarting(true)
+    try {
+      const proxyParams = {
+        platform_proxy_mode: batchProxyMode,
+        platform_proxy_value: batchProxyValue.trim(),
+      }
+      const endpoint = kind === 'relogin' ? '/accounts/relogin/batch' : '/accounts/reset-password/batch'
+      const params = kind === 'relogin'
+        ? {
+            browser_mode: 'headless',
+            keep_browser_open: 'false',
+            login_mode: 'auto',
+            ...proxyParams,
+          }
+        : { ...proxyParams }
+      const res = await apiFetch(endpoint, {
+        method: 'POST',
+        body: JSON.stringify({
+          platform: tab,
+          ids: [...selectedIds],
+          select_all: false,
+          concurrency: batchCodexConcurrency,
+          params,
+        }),
+      })
+      if (res?.task_id) {
+        setBatchTask({
+          taskId: res.task_id,
+          title: `批量${label} (${selectedCount})`,
+        })
+        setBatchTaskStatus(null)
+      } else {
+        setStarting(false)
+      }
+    } catch (e) {
+      console.error(e)
+      setStarting(false)
+    }
+  }
+
   const startBatchRefresh = async ({ reloginInvalid, reloginAll }: { reloginInvalid: boolean; reloginAll: boolean }) => {
     setShowRefreshOptions(false)
     setBatchRefreshing(true)
@@ -2982,6 +3032,8 @@ export default function Accounts() {
             setBatchRefreshing(false)
             setBatchCodexAuthorizing(false)
             setBatchTwoFAEnabling(false)
+            setBatchReloginStarting(false)
+            setBatchResetPasswordStarting(false)
             refresh()
           }}
           onDone={(status) => {
@@ -2989,6 +3041,8 @@ export default function Accounts() {
             setBatchRefreshing(false)
             setBatchCodexAuthorizing(false)
             setBatchTwoFAEnabling(false)
+            setBatchReloginStarting(false)
+            setBatchResetPasswordStarting(false)
             refresh()
           }}
         />
@@ -3188,49 +3242,71 @@ export default function Accounts() {
                   </Button>
                   <BatchCopyTokenButton selectedIds={[...selectedIds]} disabled={loading || bulkDeleting || selectingAll} />
                 </div>
+                <div className="flex shrink-0 flex-wrap items-center gap-1.5 self-end">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    disabled={batchReloginStarting || batchTwoFAEnabling || batchResetPasswordStarting || batchRefreshing || batchCodexAuthorizing || loading || selectedCount === 0}
+                    className="h-7 px-2.5 text-[var(--text-muted)] hover:text-sky-500 hover:bg-sky-500/10"
+                    title="为已选账号重新登录（密码+2FA 刷新）"
+                    onClick={() => void startBatchSelectedAction('relogin')}
+                  >
+                    <RotateCcw className={`mr-1 h-3.5 w-3.5 ${batchReloginStarting ? 'animate-spin' : ''}`} />
+                    {batchReloginStarting ? '重登中...' : `重新登录(${selectedCount})`}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    disabled={batchTwoFAEnabling || batchReloginStarting || batchResetPasswordStarting || batchRefreshing || batchCodexAuthorizing || loading || selectedCount === 0}
+                    className="h-7 px-2.5 text-[var(--text-muted)] hover:text-emerald-500 hover:bg-emerald-500/10"
+                    title="为已选账号开启 TOTP 2FA（已开启的账号会自动跳过）"
+                    onClick={async () => {
+                      if (selectedCount === 0) return
+                      if (!window.confirm(`为已选 ${selectedCount} 个账号开启 2FA（TOTP）？\n\n将使用邮箱+密码重新登录并绑定 TOTP，已开启 2FA 的账号会自动跳过。`)) return
+                      setBatchTwoFAEnabling(true)
+                      try {
+                        const res = await apiFetch('/accounts/enable-2fa/batch', {
+                          method: 'POST',
+                          body: JSON.stringify({
+                            platform: tab,
+                            ids: [...selectedIds],
+                            params: {
+                              browser_mode: 'headless',
+                              keep_browser_open: 'false',
+                              platform_proxy_mode: batchProxyMode,
+                              platform_proxy_value: batchProxyValue.trim(),
+                            },
+                            concurrency: batchCodexConcurrency,
+                          }),
+                        })
+                        if (res?.task_id) {
+                          setBatchTask({ taskId: res.task_id, title: `批量开启 2FA (${selectedCount})` })
+                          setBatchTaskStatus(null)
+                        } else {
+                          setBatchTwoFAEnabling(false)
+                        }
+                      } catch (e) {
+                        console.error(e)
+                        setBatchTwoFAEnabling(false)
+                      }
+                    }}
+                  >
+                    <ShieldCheck className={`mr-1 h-3.5 w-3.5 ${batchTwoFAEnabling ? 'animate-pulse' : ''}`} />
+                    {batchTwoFAEnabling ? '开启中...' : `开启2FA(${selectedCount})`}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    disabled={batchResetPasswordStarting || batchReloginStarting || batchTwoFAEnabling || batchRefreshing || batchCodexAuthorizing || loading || selectedCount === 0}
+                    className="h-7 px-2.5 text-[var(--text-muted)] hover:text-amber-500 hover:bg-amber-500/10"
+                    title="为已选账号重置密码（邮箱+2FA）"
+                    onClick={() => void startBatchSelectedAction('reset_password')}
+                  >
+                    <KeyRound className={`mr-1 h-3.5 w-3.5 ${batchResetPasswordStarting ? 'animate-pulse' : ''}`} />
+                    {batchResetPasswordStarting ? '重置中...' : `重置密码(${selectedCount})`}
+                  </Button>
+                </div>
               </>
-            ) : null}
-            {tab === 'chatgpt' ? (
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={batchTwoFAEnabling || batchRefreshing || batchCodexAuthorizing || loading || selectedCount === 0}
-              className="h-7 px-2.5 text-[var(--text-muted)] hover:text-emerald-500 hover:bg-emerald-500/10"
-              title="为已选账号开启 TOTP 2FA（已开启的账号会自动跳过）"
-              onClick={async () => {
-                if (selectedCount === 0) return
-                if (!window.confirm(`为已选 ${selectedCount} 个账号开启 2FA（TOTP）？\n\n将使用邮箱+密码重新登录并绑定 TOTP，已开启 2FA 的账号会自动跳过。`)) return
-                setBatchTwoFAEnabling(true)
-                try {
-                  const res = await apiFetch('/accounts/enable-2fa/batch', {
-                    method: 'POST',
-                    body: JSON.stringify({
-                      platform: tab,
-                      ids: [...selectedIds],
-                      params: {
-                        browser_mode: 'headless',
-                        keep_browser_open: 'false',
-                        platform_proxy_mode: batchProxyMode,
-                        platform_proxy_value: batchProxyValue.trim(),
-                      },
-                      concurrency: batchCodexConcurrency,
-                    }),
-                  })
-                  if (res?.task_id) {
-                    setBatchTask({ taskId: res.task_id, title: `批量开启 2FA (${selectedCount})` })
-                    setBatchTaskStatus(null)
-                  } else {
-                    setBatchTwoFAEnabling(false)
-                  }
-                } catch (e) {
-                  console.error(e)
-                  setBatchTwoFAEnabling(false)
-                }
-              }}
-            >
-              <ShieldCheck className={`mr-1 h-3.5 w-3.5 ${batchTwoFAEnabling ? 'animate-pulse' : ''}`} />
-              {batchTwoFAEnabling ? '开启中...' : `开启2FA(${selectedCount})`}
-            </Button>
             ) : null}
             <Button
               variant="ghost"

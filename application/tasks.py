@@ -1435,7 +1435,10 @@ def _execute_relogin_for_account(
 ) -> dict[str, Any]:
     if logger.is_cancel_requested():
         return {"account_id": account_id, "email": email, "cancelled": True}
-    action_label = "开启 2FA" if action_id == "enable_2fa" else "重新登录"
+    action_label = {
+        "enable_2fa": "开启 2FA",
+        "reset_password": "重置密码",
+    }.get(action_id, "重新登录")
     try:
         logger.log(f"{email}: 开始{action_label}")
         result = _execute_runtime_action_with_worker_proxy(
@@ -3057,7 +3060,7 @@ def _execute_relogin_batch_task(payload: dict[str, Any], logger: TaskLogger) -> 
     ]
     params = dict(payload.get("params") or {})
     action_id = str(payload.get("action_id") or "relogin")
-    if action_id not in {"relogin", "enable_2fa"}:
+    if action_id not in {"relogin", "enable_2fa", "reset_password"}:
         action_id = "relogin"
     if not params.get("browser_mode"):
         params["browser_mode"] = "headless"
@@ -3065,7 +3068,10 @@ def _execute_relogin_batch_task(payload: dict[str, Any], logger: TaskLogger) -> 
         params["keep_browser_open"] = "false"
     concurrency = _relogin_batch_concurrency(payload.get("concurrency", 1), len(account_ids))
     task_id = str(getattr(logger, "task_id", "") or "")
-    batch_label = "批量开启 2FA" if action_id == "enable_2fa" else "批量重新登录"
+    batch_label = {
+        "enable_2fa": "批量开启 2FA",
+        "reset_password": "批量重置密码",
+    }.get(action_id, "批量重新登录")
 
     with Session(engine) as session:
         records = session.exec(
