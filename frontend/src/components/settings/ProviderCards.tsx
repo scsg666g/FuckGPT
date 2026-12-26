@@ -310,8 +310,8 @@ function EditModal({
   return (
     <div className="dialog-backdrop" onClick={onClose}>
       <div className={`dialog-panel ${provider.value === 'kaikaimai' ? 'dialog-panel-md' : 'dialog-panel-sm'} flex flex-col`} onClick={e => e.stopPropagation()}>
-        <div className="flex items-center justify-between border-b border-[var(--border)] px-5 py-4">
-          <div>
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border)] px-5 py-4">
+          <div className="min-w-0 wrap-anywhere">
             <h2 className="text-base font-semibold text-[var(--text-primary)]">{provider.label}</h2>
             {provider.description && <p className="mt-0.5 text-xs text-[var(--text-muted)]">{provider.description}</p>}
           </div>
@@ -401,7 +401,7 @@ function EditModal({
         </div>
         {/* Test result */}
         {testResult && (
-          <div className={`mx-5 rounded-lg px-3 py-2 text-xs ${
+          <div className={`mx-5 max-h-[20dvh] overflow-y-auto rounded-lg px-3 py-2 text-xs wrap-anywhere ${
             testResult.ok
               ? 'border border-emerald-500/20 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
               : 'border border-red-500/20 bg-red-500/10 text-red-600 dark:text-red-400'
@@ -411,7 +411,7 @@ function EditModal({
         )}
 
         {/* Footer */}
-        <div className="flex gap-1.5 border-t border-[var(--border)] px-3 py-3 sm:gap-2 sm:px-5">
+        <div className="flex shrink-0 gap-1.5 border-t border-[var(--border)] px-3 py-3 max-sm:[&>button]:px-2 sm:gap-2 sm:px-5">
           <Button onClick={handleSave} disabled={saving} className="min-w-0 flex-1 whitespace-nowrap">
             <Save className="h-3.5 w-3.5 mr-1.5" />
             {saved ? `${t('common.saved')} ✓` : saving ? t('common.saving') : t('common.save')}
